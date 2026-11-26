@@ -23,7 +23,7 @@ import { initResumeDialog, renderResumeDialog } from "./resume.js";
 export function start() {
   resetState();
   loadTranslations();
-  applyLanguage();
+  applyLanguage({ remember: false });
   initTheme();
   initUpload();
   initResumeDialog(submitResume);
