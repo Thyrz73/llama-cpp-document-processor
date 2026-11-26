@@ -784,6 +784,31 @@ class ArtifactRevisionTests(unittest.TestCase):
         self.assertEqual(self.read(name=target).name, "merge_00_0002.md")
         self.assertEqual(outside.read_text(), "Alternative")
 
+    def test_manifest_format_preserves_merge_candidate_bytes_and_provenance(self):
+        # Use different outputs for identical dependencies, published in reverse
+        # lexical order. The requested regrouped name exists in neither manifest.
+        deps = {**self.dependencies, "notes": "another group"}
+        first = "merge_00_0009.md"
+        second = "merge_00_0003.md"
+        self.previous.write(first, "First verified result — é", deps)
+        self.previous.write(second, "Second verified result", deps)
+        for compact in (False, True):
+            atomic_json(self.previous.path, self.previous.manifest, compact=compact)
+            for cache in (None, artifacts.ArtifactReuseCache()):
+                with self.subTest(compact=compact, cached=cache is not None):
+                    reused = self.read(
+                        name="merge_00_0007.md", dependencies=deps, cache=cache
+                    )
+                    self.assertEqual(reused.name, first)
+                    self.assertEqual(reused.text, "First verified result — é")
+                    self.assertEqual(
+                        reused.sha256, hashlib.sha256(reused.text.encode()).hexdigest()
+                    )
+                    self.assertEqual(reused.source_revision, 0)
+                    self.assertEqual(
+                        reused.source_config_hash, self.previous.config_hash
+                    )
+
     def test_shifted_lookup_rejects_incomplete_or_incompatible_candidates(self):
         for changes in (
             {"complete": False},

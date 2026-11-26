@@ -294,7 +294,7 @@ class Artifacts:
                 "The model or template changed. Start a new analysis.",
             )
         self.manifest["identity"] = identity
-        atomic_json(self.path, self.manifest)
+        atomic_json(self.path, self.manifest, compact=True)
         self._bound_identity = copy.deepcopy(identity)
 
     def read_compatible(
@@ -525,4 +525,4 @@ class Artifacts:
             "sha256": file_hash(path),
             "complete": True,
         }
-        atomic_json(self.path, self.manifest)
+        atomic_json(self.path, self.manifest, compact=True)
