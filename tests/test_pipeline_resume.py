@@ -15,8 +15,9 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
+from requests import Session
 from support import WordCountModelMixin, sse_event
 
 from document_processor import (
@@ -28,9 +29,14 @@ from document_processor import (
     reliability,
 )
 from document_processor.application import create_app
-from document_processor.errors import ProcessingError, WorkerStopping
+from document_processor.errors import (
+    Cancelled,
+    ModelError,
+    ProcessingError,
+    WorkerStopping,
+)
 from document_processor.files import atomic_json, file_hash
-from document_processor.jobs import JobStore
+from document_processor.jobs import JobStore, Recorder
 from document_processor.model_client import ModelClient
 from document_processor.observability import log
 from document_processor.report_text import REPORT_FILE
@@ -280,6 +286,277 @@ class PipelineResumeTests(unittest.TestCase):
             self.assertNotIn(
                 "output_tokens", step["metrics"]
             )  # Never charge old usage to this run.
+
+    def execute_observing_error(self):
+        """Capture the exception passed from the real pipeline to the worker."""
+        worker = self.services.worker
+        run_job = worker.run_job
+        errors = []
+
+        def observe(*args):
+            try:
+                run_job(*args)
+            except Exception as exc:
+                errors.append(exc)
+                raise
+
+        self.assertEqual(self.store.claim_next_job(), self.job_id)
+        with patch.object(worker, "run_job", observe):
+            worker.run_claimed(self.job_id)
+        self.assertEqual(len(errors), 1)
+        return errors[0]
+
+    def test_start_attempt_failure_closes_client_and_preserves_selected_revision(self):
+        for close_fails in (False, True):
+            with self.subTest(close_fails=close_fails):
+                self.create()
+                self.store.update_job(self.job_id, status="failed")
+                self.resume(analysis_tokens=512)
+                selected = self.store.load_config(self.job_id)
+                start_error = OSError("PRIVATE_START_ERROR")
+                with (
+                    patch.object(self.store, "start_attempt", side_effect=start_error),
+                    patch.object(
+                        Session, "close", autospec=True, side_effect=Session.close
+                    ) as close,
+                    self.assertLogs(log, level="ERROR") as logs,
+                ):
+                    if close_fails:
+                        close.side_effect = OSError("PRIVATE_CLOSE_ERROR")
+                    self.assertIs(self.execute_observing_error(), start_error)
+                close.assert_called_once_with(self.models[-1].session)
+                self.assertEqual(self.store.metrics(self.job_id)["runs"], [])
+                self.assertEqual(
+                    self.store.get_job(self.job_id)["error_code"], "analysis_failed"
+                )
+                self.assertEqual(self.store.load_config(self.job_id), selected)
+                self.assertEqual(
+                    self.store.load_config(self.job_id, revision=0), self.original
+                )
+                log_output = "\n".join(logs.output)
+                self.assertNotIn("PRIVATE_", log_output)
+                self.assertEqual('operation="session_close"' in log_output, close_fails)
+                # There is no attempt to recover, so Resume can queue immediately.
+                self.resume(final_tokens=512)
+                self.assert_calls(self.execute(), section=8, merge=2, final=1)
+                self.assert_done()
+
+    def test_success_finalizes_provenance_and_closes_client_once(self):
+        self.create()
+        with patch.object(
+            Session, "close", autospec=True, side_effect=Session.close
+        ) as close:
+            self.assert_calls(self.execute(), section=8, merge=2, final=1)
+        close.assert_called_once_with(self.models[-1].session)
+        self.assert_done()
+        attempt, _ = self.steps()
+        self.assertIsNotNone(attempt["finished_at"])
+        self.assertEqual(
+            self.store.load_attempt_config(self.job_id, attempt["id"]), self.original
+        )
+
+    def test_cleanup_failures_are_independent_and_reach_the_worker(self):
+        provenance_error = OSError("PRIVATE_PROVENANCE_ERROR")
+        close_error = OSError("PRIVATE_CLOSE_ERROR")
+        finish_error = OSError("PRIVATE_FINISH_ERROR")
+        record_provenance = Recorder.provenance
+        record_finish = Recorder.finish
+        for (
+            scenario,
+            expected_error,
+            recorded_status,
+            durable_status,
+            generation_calls,
+        ) in (
+            ("initial_provenance", provenance_error, "failed", "failed", 0),
+            ("final_provenance", provenance_error, "failed", "failed", 11),
+            ("close", close_error, "failed", "failed", 11),
+            ("finish", finish_error, "done", "running", 11),
+            ("combined", provenance_error, "failed", "running", 11),
+        ):
+            with self.subTest(scenario=scenario):
+                self.create()
+                first_call = len(self.calls)
+
+                def provenance(recorder, value, scenario=scenario):
+                    final = "generation_calls" in value
+                    if (final and scenario in ("final_provenance", "combined")) or (
+                        not final and scenario == "initial_provenance"
+                    ):
+                        raise provenance_error
+                    record_provenance(recorder, value)
+
+                with (
+                    patch.object(
+                        Recorder, "provenance", autospec=True, side_effect=provenance
+                    ) as record,
+                    patch.object(
+                        Recorder, "finish", autospec=True, side_effect=record_finish
+                    ) as finish,
+                    patch.object(
+                        Session, "close", autospec=True, side_effect=Session.close
+                    ) as close,
+                    self.assertLogs(log, level="INFO") as logs,
+                ):
+                    if scenario in ("finish", "combined"):
+                        finish.side_effect = finish_error
+                    if scenario in ("close", "combined"):
+                        close.side_effect = close_error
+                    self.assertIs(self.execute_observing_error(), expected_error)
+                self.assertEqual(len(self.calls) - first_call, generation_calls)
+                self.assertEqual(record.call_count, 2)
+                self.assertEqual(
+                    record.call_args.args[1]["generation_calls"], generation_calls
+                )
+                close.assert_called_once_with(self.models[-1].session)
+                finish.assert_called_once_with(ANY, recorded_status)
+                attempt, _ = self.steps()
+                self.assertEqual(attempt["status"], durable_status)
+                self.assertEqual(
+                    attempt["finished_at"] is None, durable_status == "running"
+                )
+                self.assertEqual(
+                    self.store.get_job(self.job_id)["error_code"], "analysis_failed"
+                )
+                log_output = "\n".join(logs.output)
+                self.assertNotIn("job_finished ", log_output)
+                self.assertNotIn("PRIVATE_", log_output)
+                if scenario == "combined":
+                    for operation in (
+                        "attempt_provenance",
+                        "session_close",
+                        "attempt_finish",
+                    ):
+                        self.assertIn(f'operation="{operation}"', log_output)
+
+    def test_secondary_step_and_cleanup_failures_keep_the_processing_exception(self):
+        record_step = Recorder.end
+        record_provenance = Recorder.provenance
+        record_finish = Recorder.finish
+        for error, job_status, attempt_status in (
+            (ModelError("stream_error", "Generation failed."), "failed", "failed"),
+            (Cancelled(), "cancelled", "cancelled"),
+            (WorkerStopping(), "running", "interrupted"),
+        ):
+            for during_save in (False, True):
+                with self.subTest(error=type(error).__name__, during_save=during_save):
+                    self.create()
+
+                    def end(recorder, handle, status, metrics=None):
+                        if status in ("failed", "cancelled", "interrupted"):
+                            raise OSError("PRIVATE_STEP_ERROR")
+                        record_step(recorder, handle, status, metrics)
+
+                    def provenance(recorder, value):
+                        if "generation_calls" in value:
+                            raise OSError("PRIVATE_PROVENANCE_ERROR")
+                        record_provenance(recorder, value)
+
+                    failure_point = (
+                        patch.object(pipeline, "archive_report", side_effect=error)
+                        if during_save
+                        else patch.object(
+                            ResumeStreamModel, "complete", side_effect=error
+                        )
+                    )
+                    with (
+                        failure_point,
+                        patch.object(Recorder, "end", autospec=True, side_effect=end),
+                        patch.object(
+                            Recorder,
+                            "provenance",
+                            autospec=True,
+                            side_effect=provenance,
+                        ),
+                        patch.object(
+                            Recorder, "finish", autospec=True, side_effect=record_finish
+                        ) as finish,
+                        patch.object(
+                            Session,
+                            "close",
+                            autospec=True,
+                            side_effect=OSError("PRIVATE_CLOSE_ERROR"),
+                        ) as close,
+                        self.assertLogs(log, level="ERROR") as logs,
+                    ):
+                        if not during_save:
+                            finish.side_effect = OSError("PRIVATE_FINISH_ERROR")
+                        self.assertIs(self.execute_observing_error(), error)
+                    close.assert_called_once_with(self.models[-1].session)
+                    finish.assert_called_once_with(ANY, attempt_status)
+                    attempt, steps = self.steps()
+                    self.assertEqual(
+                        attempt["status"], attempt_status if during_save else "running"
+                    )
+                    key = "report" if during_save else "analysis_0000.md"
+                    self.assertEqual(steps[key]["status"], "running")
+                    job = self.store.get_job(self.job_id)
+                    self.assertEqual(job["status"], job_status)
+                    self.assertEqual(job["error_code"], getattr(error, "code", ""))
+                    self.assertIsNone(job["phase_args"].get("failed_phase"))
+                    log_output = "\n".join(logs.output)
+                    self.assertNotIn("PRIVATE_", log_output)
+                    self.assertIn('operation="step_end"', log_output)
+
+    def test_unfinished_attempt_blocks_resume_until_recovery_preserves_its_revision(
+        self,
+    ):
+        self.create()
+        self.failure = ("section", 2, "output_limit")
+        self.assert_calls(self.execute(), section=2)
+        self.resume(analysis_tokens=512)
+        selected = self.store.load_config(self.job_id)
+        finish_error = OSError("Controlled finalization failure")
+        with (
+            patch.object(
+                Recorder, "finish", autospec=True, side_effect=finish_error
+            ) as finish,
+            patch.object(
+                Session, "close", autospec=True, side_effect=Session.close
+            ) as close,
+            self.assertLogs(log, level="ERROR"),
+        ):
+            self.assertIs(self.execute_observing_error(), finish_error)
+        finish.assert_called_once_with(ANY, "done")
+        close.assert_called_once_with(self.models[-1].session)
+        attempt, _ = self.steps()
+        self.assertEqual(attempt["status"], "running")
+        self.assertIsNone(attempt["finished_at"])
+        self.assertEqual(self.store.get_job(self.job_id)["status"], "failed")
+        revised_budgets = {"final_tokens": 512}
+        response = self.client.post(
+            f"/api/jobs/{self.job_id}/resume", json=revised_budgets
+        )
+        self.assertEqual(
+            (response.status_code, response.json["error_code"]),
+            (409, "resume_conflict"),
+        )
+        self.assertEqual(self.store.load_config(self.job_id), selected)
+        self.assertEqual(self.steps()[0], attempt)
+
+        self.restart()
+        recovered, _ = self.steps()
+        self.assertEqual(recovered["id"], attempt["id"])
+        self.assertEqual(recovered["status"], "interrupted")
+        self.assertIsNotNone(recovered["finished_at"])
+        self.assertEqual(
+            self.store.load_attempt_config(self.job_id, recovered["id"]), selected
+        )
+        self.resume(**revised_budgets)
+        self.assertEqual(self.execute(), [])
+        self.assert_done()
+        self.assert_reused(REPORT_FILE, 256, revision=1)
+        runs = self.store.metrics(self.job_id)["runs"]
+        self.assertEqual(
+            [run["status"] for run in runs], ["done", "interrupted", "failed"]
+        )
+        self.assertEqual(
+            self.store.load_attempt_config(self.job_id, runs[2]["id"]), self.original
+        )
+        self.assertEqual(
+            self.store.load_attempt_config(self.job_id, runs[0]["id"]),
+            {**selected, **revised_budgets},
+        )
 
     def test_fresh_baseline_is_eleven_calls(self):
         for budget in (256, 512):

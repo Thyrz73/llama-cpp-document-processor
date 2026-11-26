@@ -140,14 +140,6 @@ class JobRun:
                 "retry_limit", "The retry limit was reached. Start a new analysis."
             )
         self.artifacts = Artifacts(self.directory, self.config)
-        # Create the client before recording the attempt, so a failure here
-        # cannot leave an attempt that looks active forever.
-        self.model = runtime.model_client(self.config)
-        self.model.cancel_check = lambda: runtime.cancellation_requested(job_id)
-        self.recorder = self.store.start_attempt(
-            job_id, self.job.get("queued_at") or self.job["created_at"]
-        )
-        self.config_revision = self.recorder.config_revision
         self._artifact_cache = ArtifactReuseCache()
         self.preview_path = self.directory / PREVIEW_FILE
         self.preview_payload: dict[str, Any] | None = None
@@ -166,6 +158,19 @@ class JobRun:
         self._generation_audit: (
             tuple[str, tuple[int, ...], int, dict | None, dict] | None
         ) = None
+
+        # A factory failure must leave no attempt. Until the recorder is
+        # acquired, initialization owns the client and closes it on failure.
+        self.model = runtime.model_client(self.config)
+        try:
+            self.model.cancel_check = lambda: runtime.cancellation_requested(job_id)
+            self.recorder = self.store.start_attempt(
+                job_id, self.job.get("queued_at") or self.job["created_at"]
+            )
+            self.config_revision = self.recorder.config_revision
+        except BaseException:
+            self._cleanup("session_close", lambda: self.model.session.close())
+            raise
 
     def execute(self):
         """Run every step, then record how the attempt ended and close the client."""
@@ -189,34 +194,71 @@ class JobRun:
                 notes, final_text, evidence_limit, final_instruction, len(chunks)
             )
             self._save_report(final, extracted, len(chunks))
-            status = "done"
-            log.info(
-                "job_finished job_id=%s pages=%d chunks=%d calls=%d",
-                self.job_id,
-                extracted["page_count"],
-                len(chunks),
-                self.calls,
-            )
         except WorkerStopping:
             status = "interrupted"
             raise
         except Cancelled:
             status = "cancelled"
             raise
+        else:
+            status = "done"
         finally:
-            self.store.previews.discard(self.job_id)
-            model = self.model
-            self.recorder.provenance(
-                {
-                    **model.capabilities,
-                    "tokenization_calls": model.tokenization_calls,
-                    "tokenization_ms": model.tokenization_ms,
-                    "tokenization_cache_hits": model.tokenization_cache_hits,
-                    "generation_calls": self.calls,
-                }
+            self._finalize_attempt(status)
+        log.info(
+            "job_finished job_id=%s pages=%d chunks=%d calls=%d",
+            self.job_id,
+            extracted["page_count"],
+            len(chunks),
+            self.calls,
+        )
+
+    def _cleanup(
+        self, operation: str, action: Callable[[], None]
+    ) -> BaseException | None:
+        """Attempt one cleanup action without logging private exception details."""
+        try:
+            action()
+        except BaseException as exc:
+            event(
+                "job_cleanup_failed",
+                logging.ERROR,
+                job_id=self.job_id,
+                operation=operation,
+                error_type=type(exc).__name__,
             )
-            self.recorder.finish(status)
-            model.session.close()
+            return exc
+        return None
+
+    def _finalize_attempt(self, status: str) -> None:
+        """Release this attempt's resources and record its actual outcome once."""
+        preview_error = self._cleanup(
+            "preview_discard", lambda: self.store.previews.discard(self.job_id)
+        )
+        provenance_error = self._cleanup("attempt_provenance", self._record_provenance)
+        close_error = self._cleanup("session_close", lambda: self.model.session.close())
+        cleanup_error = preview_error or provenance_error or close_error
+        terminal_status = "failed" if status == "done" and cleanup_error else status
+        # Keep the running row if this write fails. The store's startup recovery
+        # owns interrupted rows, and Resume must still reject an active attempt.
+        finish_error = self._cleanup(
+            "attempt_finish", lambda: self.recorder.finish(terminal_status)
+        )
+        if status == "done":
+            error = cleanup_error or finish_error
+            if error is not None:
+                raise error
+
+    def _record_provenance(self) -> None:
+        model = self.model
+        self.recorder.provenance(
+            {
+                **model.capabilities,
+                "tokenization_calls": model.tokenization_calls,
+                "tokenization_ms": model.tokenization_ms,
+                "tokenization_cache_hits": model.tokenization_cache_hits,
+                "generation_calls": self.calls,
+            }
+        )
 
     # Steps --------------------------------------------------------------------
 
@@ -588,14 +630,16 @@ class JobRun:
                 bytes=report_path.stat().st_size,
             )
             self.recorder.end(handle, "done")
-        except WorkerStopping:
-            self.recorder.end(handle, "interrupted", {"stop_category": "interrupted"})
-            raise
-        except Cancelled:
-            self.recorder.end(handle, "cancelled", {"error_code": "cancelled"})
-            raise
-        except Exception:
-            self.recorder.end(handle, "failed", {"error_code": "report_save_failed"})
+        except Exception as exc:
+            if isinstance(exc, WorkerStopping):
+                status, metrics = "interrupted", {"stop_category": "interrupted"}
+            elif isinstance(exc, Cancelled):
+                status, metrics = "cancelled", {"error_code": "cancelled"}
+            else:
+                status, metrics = "failed", {"error_code": "report_save_failed"}
+            self._cleanup(
+                "step_end", lambda: self.recorder.end(handle, status, metrics)
+            )
             raise
 
     # Helpers ------------------------------------------------------------------
@@ -767,18 +811,16 @@ class JobRun:
             )
             self.recorder.end(handle, "done", measurements)
             return result
-        except WorkerStopping:
-            measurements = dict(model.current_metrics) if generation else {}
-            measurements["stop_category"] = "interrupted"
-            self.recorder.end(handle, "interrupted", measurements)
-            raise
         except Exception as exc:
             measurements = dict(model.current_metrics) if generation else {}
-            measurements["error_code"] = getattr(exc, "code", "step_failed")
-            self.recorder.end(
-                handle,
-                "cancelled" if isinstance(exc, Cancelled) else "failed",
-                measurements,
+            if isinstance(exc, WorkerStopping):
+                status = "interrupted"
+                measurements["stop_category"] = "interrupted"
+            else:
+                status = "cancelled" if isinstance(exc, Cancelled) else "failed"
+                measurements["error_code"] = getattr(exc, "code", "step_failed")
+            self._cleanup(
+                "step_end", lambda: self.recorder.end(handle, status, measurements)
             )
             raise
 
