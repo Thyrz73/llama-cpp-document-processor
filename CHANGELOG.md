@@ -35,7 +35,7 @@ First planned tagged release of the existing v2 application. This entry prepares
 ### Compatibility
 
 - Python 3.12 is the Docker/CI baseline. Node 22 is needed only for frontend development.
-- SQLite migrations 1–6 preserve historical rows/files, adding configuration revision references and their index without backfilling old attempts. Downgrades require the old application and its matching coherent backup. Application, schema and artifact/prompt versions are independent.
+- SQLite migrations 1–7 preserve historical rows and files. Configuration revision references avoid backfilling old attempts. Version 7 adds a child-key index for cascading attempt-step deletion. Downgrades require the old application and its matching coherent backup. Application, schema and artifact/prompt versions are independent.
 - Old snapshots and `previous_reports/` remain retained. Legacy jobs without snapshots require Retry and may be recomputed; unverifiable source/model/template identity prevents artifact reuse. Retry preserves the selected settings, including earlier resume budgets, and does not automatically continue token-limited output. See [selective reuse and resource limits](docs/resume-artifact-reuse.md).
 - Extraction-process isolation remains deferred after evaluation. OCR cancellation waits for the current operation or timeout. Large PDFs may exceed memory limits despite upload/pixel bounds.
 - See [release gates and rollback](docs/releasing.md), [measured validation](docs/release-validation.md) and [saved-job compatibility](docs/migration-v2.md). Publication requires approval and validation of the final commit.

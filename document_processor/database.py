@@ -271,6 +271,11 @@ def _index_attempt_configuration_references(con):
     )
 
 
+def _index_step_run_references(con):
+    """Version 7: find a run's steps by child key during cascading deletion."""
+    con.execute("CREATE INDEX IF NOT EXISTS job_steps_by_run ON job_steps(run_id)")
+
+
 # Ordered (version, migration) pairs. Append only; never edit a released migration.
 MIGRATIONS = (
     (1, _create_jobs),
@@ -279,6 +284,7 @@ MIGRATIONS = (
     (4, _index_job_order_and_status),
     (5, _add_configuration_revisions),
     (6, _index_attempt_configuration_references),
+    (7, _index_step_run_references),
 )
 
 

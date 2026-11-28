@@ -16,9 +16,18 @@ INDEXES = {
     "jobs_by_created": ("created_at", "id"),
     "jobs_by_status_created": ("status", "created_at", "id"),
 }
+JOB_TABLES = (
+    "jobs",
+    "job_configs",
+    "job_runs",
+    "job_steps",
+    "job_config_revisions",
+    "job_config_selections",
+    "job_run_config_revisions",
+)
 
 
-def populate(store, count):
+def populate(store, count, *, steps_per_run=2):
     """Create deterministic ties and old active jobs at the end of physical insertion order."""
     base = datetime(2026, 1, 1, tzinfo=UTC)
     config = {
@@ -46,7 +55,7 @@ def populate(store, count):
         for attempt in range(2):
             run_id = (number - 1) * 2 + attempt + 1
             runs.append((run_id, identifier, created))
-            for offset in range(2):
+            for offset in range(steps_per_run):
                 steps.append((run_id, identifier, f"analysis_{offset:04d}.md", created))
     with store.connect() as con:
         con.executemany(
@@ -242,15 +251,6 @@ class JobIndexTests(unittest.TestCase):
 
 class RevisionReferenceIndexTests(unittest.TestCase):
     INDEX = "job_run_config_revisions_by_revision"
-    TABLES = (
-        "jobs",
-        "job_configs",
-        "job_runs",
-        "job_steps",
-        "job_config_revisions",
-        "job_config_selections",
-        "job_run_config_revisions",
-    )
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -283,7 +283,7 @@ class RevisionReferenceIndexTests(unittest.TestCase):
                     tuple(row)
                     for row in con.execute(f"SELECT * FROM {table} ORDER BY 1, 2")
                 ]
-                for table in self.TABLES
+                for table in JOB_TABLES
             }
 
     def test_v6_upgrade_preserves_all_rows_and_files_and_is_idempotent(self):
@@ -353,7 +353,7 @@ class RevisionReferenceIndexTests(unittest.TestCase):
         self.assertEqual(self.store.metrics(other), other_metrics)
         self.assertEqual(self.store.load_config(other), other_config)
         with self.store.connect() as con:
-            for table in self.TABLES:
+            for table in JOB_TABLES:
                 column = "id" if table == "jobs" else "job_id"
                 self.assertEqual(
                     con.execute(
@@ -406,6 +406,207 @@ class RevisionReferenceIndexTests(unittest.TestCase):
                     )
                 },
             )
+
+
+class StepRunIndexTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def open_store(self, name):
+        directory = self.root / name
+        directory.mkdir()
+        store = JobStore(directory)
+        self.addCleanup(store.close)
+        return store
+
+    def add_revised_job(self, store, identifier):
+        original = {"max_attempts": 4, "merge_tokens": 512}
+        queued_at = "2026-01-01T00:00:00+00:00"
+        store.create_job(identifier, "revised.pdf", "Analyze", 1, original)
+        for revision, budget in enumerate((1024, 2048), start=1):
+            store.update_job(identifier, status="failed")
+            snapshot = {**original, "merge_tokens": budget}
+            self.assertEqual(store.save_config_revision(identifier, snapshot), revision)
+            self.assertEqual(
+                store.requeue(identifier, 4, config_revision=revision),
+                ("queued", revision - 1),
+            )
+            attempt = store.start_attempt(identifier, queued_at)
+            self.assertEqual(attempt.config_revision, revision)
+            for step in range(20):
+                attempt.end(attempt.start("merge", f"merge_00_{step:04d}.md"), "done")
+            attempt.finish("failed")
+        store.update_job(identifier, status="failed")
+
+    def contents(self, store, *, excluding=None):
+        with store.connect() as con:
+            tables = [
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table'"
+                )
+                if row[0] in JOB_TABLES
+            ]
+            return {
+                table: [
+                    dict(row)
+                    for row in con.execute(f"SELECT * FROM {table} ORDER BY 1, 2")
+                    if excluding is None
+                    or row["id" if table == "jobs" else "job_id"] != excluding
+                ]
+                for table in tables
+            }
+
+    def assert_schema(self, store):
+        with database.connect(store.db_path) as con:
+            self.assertEqual(
+                {
+                    row["name"]: (
+                        row["partial"],
+                        tuple(
+                            column["name"]
+                            for column in con.execute(
+                                "SELECT name FROM pragma_index_info(?)",
+                                (row["name"],),
+                            )
+                        ),
+                    )
+                    for row in con.execute("PRAGMA index_list(job_steps)")
+                },
+                {
+                    "job_steps_by_job": (0, ("job_id", "id")),
+                    "job_steps_by_run": (0, ("run_id",)),
+                },
+            )
+            self.assertEqual(con.execute("PRAGMA foreign_key_check").fetchall(), [])
+            return [
+                tuple(row)
+                for row in con.execute(
+                    "SELECT * FROM schema_migrations ORDER BY version"
+                )
+            ]
+
+    def test_fresh_schema_and_every_supported_upgrade_preserve_existing_rows(self):
+        for version in range(7):
+            with self.subTest(version=version):
+                store = self.open_store(f"v{version}")
+                if version:
+                    with patch.object(
+                        database, "MIGRATIONS", database.MIGRATIONS[:version]
+                    ):
+                        database.initialize(store.db_path)
+                if version == 1:
+                    with store.connect() as con:
+                        con.execute(
+                            "INSERT INTO jobs (id,filename,question,status,created_at,updated_at) "
+                            "VALUES ('old','old.pdf','Saved question','done','2025-01-01','2025-01-02')"
+                        )
+                if version >= 2:
+                    populate(store, 5)
+                if version >= 5:
+                    self.add_revised_job(store, "a" * 32)
+
+                before, applied = {}, []
+                if version:
+                    before = self.contents(store)
+                    with store.connect() as con:
+                        applied = [
+                            tuple(row)
+                            for row in con.execute(
+                                "SELECT * FROM schema_migrations ORDER BY version"
+                            )
+                        ]
+                database.initialize(store.db_path)
+                migrated = self.contents(store)
+                for table, rows in before.items():
+                    # Upgrades from early schemas may add columns to existing rows.
+                    for old, new in zip(rows, migrated[table], strict=True):
+                        self.assertEqual({name: new[name] for name in old}, old)
+                ledger = self.assert_schema(store)
+                self.assertEqual([row[0] for row in ledger], list(range(1, 8)))
+                self.assertEqual(ledger[:version], applied)
+                database.initialize(store.db_path)
+                self.assertEqual(self.assert_schema(store), ledger)
+                self.assertEqual(self.contents(store), migrated)
+
+    def test_v6_rejects_v7_and_v7_can_reapply_an_existing_index(self):
+        store = self.open_store("ledger")
+        database.initialize(store.db_path)
+        before = self.assert_schema(store)
+        with (
+            patch.object(database, "MIGRATIONS", database.MIGRATIONS[:6]),
+            self.assertRaisesRegex(
+                database.SchemaVersionError, r"schema version 7.*supports \(6\)"
+            ),
+        ):
+            database.initialize(store.db_path)
+        self.assertEqual(self.assert_schema(store), before)
+        with store.connect() as con:
+            con.execute("DELETE FROM schema_migrations WHERE version=7")
+        database.initialize(store.db_path)
+        self.assertEqual(
+            [version for version, _ in self.assert_schema(store)], list(range(1, 8))
+        )
+
+    def deletion_plan(self, store):
+        with database.connect(store.db_path) as con:
+            return " ".join(
+                row["detail"]
+                for row in con.execute(
+                    "EXPLAIN QUERY PLAN DELETE FROM job_runs WHERE id=?", (1,)
+                )
+            )
+
+    def deletion_work(self, store, identifier):
+        instructions = 0
+
+        def progress():
+            nonlocal instructions
+            instructions += 1
+            return 0
+
+        with store.connect() as con:
+            con.set_progress_handler(progress, 1)
+        try:
+            self.assertIsNone(store.delete_job(identifier))
+        finally:
+            with store.connect() as con:
+                con.set_progress_handler(None, 0)
+        return instructions
+
+    def test_job_deletion_cascades_with_indexed_lookup_and_fewer_vm_instructions(self):
+        baseline = self.open_store("baseline")
+        upgraded = self.open_store("upgraded")
+        with patch.object(database, "MIGRATIONS", database.MIGRATIONS[:6]):
+            database.initialize(baseline.db_path)
+        populate(baseline, 1000, steps_per_run=20)
+        identifier = "a" * 32
+        self.add_revised_job(baseline, identifier)
+        self.add_revised_job(baseline, "b" * 32)
+        with (
+            database.connect(baseline.db_path) as source,
+            database.connect(upgraded.db_path) as target,
+        ):
+            source.backup(target)
+
+        self.assertIn("SCAN job_steps", self.deletion_plan(baseline))
+        database.initialize(upgraded.db_path)
+        plan = self.deletion_plan(upgraded)
+        self.assertIn(
+            "SEARCH job_steps USING COVERING INDEX job_steps_by_run (run_id=?)", plan
+        )
+        self.assertNotIn("SCAN job_steps", plan)
+
+        expected = self.contents(baseline, excluding=identifier)
+        before = self.deletion_work(baseline, identifier)
+        after = self.deletion_work(upgraded, identifier)
+        self.assertLess(after, before)
+        for store in (baseline, upgraded):
+            self.assertEqual(self.contents(store), expected)
+            with store.connect() as con:
+                self.assertEqual(con.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
 if __name__ == "__main__":
