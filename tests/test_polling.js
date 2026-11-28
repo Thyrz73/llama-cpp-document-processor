@@ -3566,6 +3566,9 @@ describe("Browser interface", { concurrency: false }, () => {
     const open = (browser) => trigger(browser).handlers.click[0]();
     const submit = (browser) =>
       browser.elements.resumeForm.handlers.submit[0]({ preventDefault() {} });
+    // Each render with a Resume intent replaces the saved-settings children once.
+    const resumeRenders = (browser) =>
+      browser.elements.resumeSavedSettings.replacements;
     const escape = (browser) => {
       let prevented = false;
       browser.elements.resumeDialog.handlers.cancel[0]({
@@ -3581,7 +3584,9 @@ describe("Browser interface", { concurrency: false }, () => {
         const browser = createBrowser();
         const saved = failed({ status, filename: "<analysis>.pdf" });
         await browser.respond(0, { jobs: [saved] });
+        const before = resumeRenders(browser);
         open(browser);
+        assert.equal(resumeRenders(browser) - before, 1);
         const e = browser.elements;
         assert.ok(e.resumeDialog.open);
         assert.equal(browser.document.activeElement, e.resumeCancel);
@@ -3663,6 +3668,21 @@ describe("Browser interface", { concurrency: false }, () => {
       assert.equal(browser.elements.resumeDialog.handlers.cancel.length, 1);
       assert.equal(browser.elements.resumeForm.handlers.submit.length, 1);
       assert.equal(browser.requests.length, 2);
+    });
+
+    test("unchanged history synchronizes the open dialog before skipping card rendering", async () => {
+      const browser = createBrowser();
+      await browser.respond(0, { jobs: [failed()] });
+      open(browser);
+      const before = resumeRenders(browser);
+      const card = browser.article();
+      const listRenders = browser.elements.jobs.replacements;
+      const pending = browser.api.refresh();
+      await browser.respond(1, { jobs: [failed()] });
+      await pending;
+      assert.equal(resumeRenders(browser) - before, 1);
+      assert.equal(browser.elements.jobs.replacements, listRenders);
+      assert.equal(browser.article(), card);
     });
 
     test("Retry ignores edited inputs and uses the existing bodyless endpoint", async () => {
@@ -3776,7 +3796,9 @@ describe("Browser interface", { concurrency: false }, () => {
           String(config[name] - 1),
         ]) {
           input.value = value;
+          const before = resumeRenders(browser);
           submit(browser);
+          assert.equal(resumeRenders(browser) - before, 1);
           assert.equal(browser.requests.length, 1, `${name}: ${value}`);
           assert.equal(input.attributes["aria-invalid"], "true");
           assert.equal(browser.document.activeElement, input);
@@ -3934,9 +3956,11 @@ describe("Browser interface", { concurrency: false }, () => {
           open(browser);
           browser.elements.resume_merge_tokens.value = "4500";
           const pending = browser.api.submitResume(true);
+          const before = resumeRenders(browser);
           await browser.respond(1, data);
           await pending;
           assertRestartFailure(browser, language, "error.invalid_response");
+          assert.equal(resumeRenders(browser) - before, 1, "Resume cleanup");
           assert.equal(
             state.resumeIntent.error.cause.cause.data,
             data,
@@ -3976,9 +4000,11 @@ describe("Browser interface", { concurrency: false }, () => {
         open(browser);
         browser.elements.resume_merge_tokens.value = "4500";
         const pending = browser.api.submitResume(false);
+        const before = resumeRenders(browser);
         await browser.respond(1, data);
         await pending;
         assertRestartFailure(browser, "en", "error.invalid_response");
+        assert.equal(resumeRenders(browser) - before, 1, "Retry cleanup");
       }
     });
 
@@ -3988,7 +4014,10 @@ describe("Browser interface", { concurrency: false }, () => {
         await browser.respond(0, { jobs: [failed()] });
         open(browser);
         browser.elements.resume_merge_tokens.value = "4500";
+        const beforeSubmit = resumeRenders(browser);
         const pending = browser.api.submitResume(adjusted);
+        assert.equal(resumeRenders(browser) - beforeSubmit, adjusted ? 2 : 1);
+        const beforeReply = resumeRenders(browser);
         const data = adjusted
           ? {
               ...resumed({ merge_tokens: 4500 }),
@@ -3998,8 +4027,10 @@ describe("Browser interface", { concurrency: false }, () => {
         await browser.respond(1, data);
         assert.ok(
           browser.elements.resumeDialog.open &&
-            browser.elements.resumeRetry.disabled,
+            browser.elements.resumeRetry.disabled &&
+            browser.elements.resumeDialog.attributes["aria-busy"] === "true",
         );
+        assert.equal(resumeRenders(browser), beforeReply);
         assert.equal(browser.requests[2].url, "/api/jobs");
         await browser.respond(2, {
           jobs: [
@@ -4011,6 +4042,11 @@ describe("Browser interface", { concurrency: false }, () => {
         });
         await pending;
         assert.ok(!browser.elements.resumeDialog.open);
+        assert.equal(
+          resumeRenders(browser) - beforeReply,
+          1,
+          "History refresh",
+        );
         assert.equal(browser.polls().length, 1);
       }
     });
@@ -4217,7 +4253,9 @@ describe("Browser interface", { concurrency: false }, () => {
         submit(browser);
         await browser.respond(1, data, false, status);
         assert.equal(browser.requests[2].url, "/api/jobs");
+        const before = resumeRenders(browser);
         await browser.respond(2, { jobs: status === 404 ? [] : [failed()] });
+        assert.equal(resumeRenders(browser) - before, 2, "Refresh and cleanup");
         const e = browser.elements;
         assert.equal(
           e.resumeError.textContent,
@@ -4367,8 +4405,10 @@ describe("Browser interface", { concurrency: false }, () => {
             409,
           );
           assert.equal(browser.requests[2].url, "/api/jobs");
+          const before = resumeRenders(browser);
           await browser.respond(2, data);
           await pending;
+          assert.equal(resumeRenders(browser) - before, 1, "Conflict cleanup");
           const e = browser.elements;
           assert.equal(state.jobs, jobs);
           assert.ok(Array.isArray(state.jobs));
@@ -4428,8 +4468,10 @@ describe("Browser interface", { concurrency: false }, () => {
         browser.elements.resume_merge_tokens.value = "4500";
         const pending = browser.api.submitResume(true);
         await browser.respond(1, resumed({ merge_tokens: 4500 }));
+        const before = resumeRenders(browser);
         await browser.respond(2, data);
         await pending;
+        assert.equal(resumeRenders(browser), before, "Close without rendering");
         assert.equal(state.jobs, jobs);
         assert.ok(Array.isArray(state.jobs));
         assert.equal(
@@ -4716,8 +4758,10 @@ describe("Browser interface", { concurrency: false }, () => {
       browser.elements.resume_merge_tokens.value = "1";
       submit(browser);
       for (const language of ["fr", "en"]) {
+        const before = resumeRenders(browser);
         browser.elements.uiLanguage.value = language;
         browser.elements.uiLanguage.handlers.change[0]();
+        assert.equal(resumeRenders(browser) - before, 1, language);
         assert.equal(
           trigger(browser).textContent,
           translations[language]["Resume…"],

@@ -18,7 +18,7 @@ import {
 import { stopLivePolling, syncLivePolling, translateLive } from "./live.js";
 import { closeDeleteDialog, renderDeleteDialog } from "./history.js";
 import { initSettings, renderConfig } from "./settings.js";
-import { initResumeDialog, renderResumeDialog } from "./resume.js";
+import { initResumeDialog } from "./resume.js";
 
 export function start() {
   resetState();
@@ -74,7 +74,6 @@ function changeLanguage() {
   translateLive();
   rerenderJobs();
   renderDeleteDialog();
-  renderResumeDialog();
   renderJobsNotice();
   if (state.profileConfig) renderConfig(state.profileConfig);
 }

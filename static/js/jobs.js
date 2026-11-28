@@ -10,7 +10,6 @@ import { invalidateLivePreview, syncLivePolling } from "./live.js";
 import {
   openResumeDialog,
   closeResumeDialog,
-  renderResumeDialog,
   syncResumeDialog,
   modifiedBudgets,
 } from "./resume.js";
@@ -433,7 +432,6 @@ async function restartJob(id, budgets) {
       state.restartingJobs.delete(id);
       if (success && intent === state.resumeIntent) closeResumeDialog();
       renderJobs();
-      renderResumeDialog();
     }
   }
 }
