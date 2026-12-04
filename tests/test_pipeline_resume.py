@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import unittest
 import weakref
@@ -43,6 +44,10 @@ from document_processor.report_text import REPORT_FILE
 from document_processor.settings import Settings
 
 PARTIAL = "INCOMPLETE RESPONSE MUST NEVER BE REUSED"
+
+
+class PublicationCrash(BaseException):
+    """Stop at a filesystem/SQLite boundary without worker error recording."""
 
 
 class ResumeStreamModel(WordCountModelMixin, ModelClient):
@@ -263,6 +268,9 @@ class PipelineResumeTests(unittest.TestCase):
             self.assertIn(f"[Page {index}]", report)
         current, steps = self.steps()
         self.assertEqual(current["status"], "done")
+        self.assertIsNotNone(current["finished_at"])
+        self.assertEqual(steps["report"]["status"], "done")
+        self.assertEqual(steps["report"]["finished_at"], current["finished_at"])
         self.assertEqual(
             current["provenance"]["generation_calls"],
             sum(
@@ -286,6 +294,35 @@ class PipelineResumeTests(unittest.TestCase):
             self.assertNotIn(
                 "output_tokens", step["metrics"]
             )  # Never charge old usage to this run.
+
+    def publication(self):
+        with self.store.connect() as con:
+            return con.execute(
+                "SELECT * FROM report_publications WHERE job_id=?", (self.job_id,)
+            ).fetchone()
+
+    def assert_report_status(self, status):
+        for endpoint in ("report", "report/view"):
+            with self.client.get(f"/api/jobs/{self.job_id}/{endpoint}") as response:
+                self.assertEqual(response.status_code, status)
+
+    def assert_publication_pending(self, phase="saving"):
+        job = self.store.get_job(self.job_id)
+        attempt, steps = self.steps()
+        row = self.publication()
+        self.assertIsNotNone(row)
+        self.assertEqual(job["status"], "running")
+        self.assertEqual(job["phase_code"], phase)
+        self.assertFalse(job.get("report_available"))
+        self.assertEqual(attempt["status"], "running")
+        saving = steps["report"]
+        self.assertEqual(saving["status"], "running")
+        self.assertIsNone(saving["finished_at"])
+        self.assertIsNone(attempt["finished_at"])
+        self.assertNotIn("generation_calls", attempt["provenance"])
+        self.assertEqual((row["run_id"], row["step_id"]), (attempt["id"], saving["id"]))
+        self.assert_report_status(409)
+        return row
 
     def execute_observing_error(self):
         """Capture the exception passed from the real pipeline to the worker."""
@@ -343,19 +380,423 @@ class PipelineResumeTests(unittest.TestCase):
 
     def test_success_finalizes_provenance_and_closes_client_once(self):
         self.create()
-        with patch.object(
-            Session, "close", autospec=True, side_effect=Session.close
-        ) as close:
+        complete = self.store.complete_report
+
+        def finish(job_id, run_id):
+            pending = self.assert_publication_pending()
+            report = self.store.job_dir(job_id) / REPORT_FILE
+            self.assertEqual(pending["sha256"], file_hash(report))
+            self.assertEqual(pending["run_id"], run_id)
+            self.assertEqual(
+                pending["config_fingerprint"], config.fingerprint(self.original)
+            )
+            self.assertEqual(pending["revision"], 0)
+            complete(job_id, run_id)
+
+        with (
+            patch.object(self.store, "complete_report", side_effect=finish) as finalize,
+            patch.object(
+                Session, "close", autospec=True, side_effect=Session.close
+            ) as close,
+        ):
             self.assert_calls(self.execute(), section=8, merge=2, final=1)
         close.assert_called_once_with(self.models[-1].session)
         self.assert_done()
         attempt, _ = self.steps()
+        finalize.assert_called_once_with(self.job_id, attempt["id"])
         self.assertIsNotNone(attempt["finished_at"])
         self.assertEqual(
             self.store.load_attempt_config(self.job_id, attempt["id"]), self.original
         )
+        self.assertIsNone(self.publication())
+        self.assert_report_status(200)
 
-    def test_cleanup_failures_are_independent_and_reach_the_worker(self):
+    def test_metrics_read_one_snapshot_across_the_terminal_commit(self):
+        self.create()
+        complete = self.store.complete_report
+        reader = JobStore(self.settings.data_dir)
+        self.addCleanup(reader.close)
+
+        def finish(job_id, run_id):
+            completed = []
+
+            def commit_between_reads(statement):
+                if statement.startswith("SELECT * FROM job_steps"):
+                    complete(job_id, run_id)
+                    completed.append(run_id)
+
+            with reader.connect() as con:
+                con.set_trace_callback(commit_between_reads)
+            try:
+                metrics = reader.metrics(job_id)
+            finally:
+                with reader.connect() as con:
+                    con.set_trace_callback(None)
+            self.assertEqual(completed, [run_id])
+            self.assertEqual(metrics["runs"][0]["status"], "running")
+            self.assertEqual(metrics["steps"][0]["step_key"], "report")
+            self.assertEqual(metrics["steps"][0]["status"], "running")
+
+        with patch.object(self.store, "complete_report", side_effect=finish):
+            self.assert_calls(self.execute(), section=8, merge=2, final=1)
+        self.assert_done()
+
+    def test_postcommit_cleanup_errors_preserve_success_on_the_last_attempt(self):
+        self.settings = replace(self.settings, max_job_attempts=1)
+        self.bind_application()
+        self.create()
+        close = Session.close
+        during_close = []
+
+        def close_after_commit(session):
+            during_close.append(
+                (self.store.get_job(self.job_id)["status"], self.steps()[0]["status"])
+            )
+            close(session)
+            raise OSError("PRIVATE_CLOSE_ERROR")
+
+        with (
+            patch.object(
+                self.store.previews,
+                "discard",
+                side_effect=ValueError("PRIVATE_PREVIEW_ERROR"),
+            ) as discard,
+            patch.object(
+                Session, "close", autospec=True, side_effect=close_after_commit
+            ) as release,
+            self.assertLogs(log, level="INFO") as logs,
+        ):
+            self.assert_calls(self.execute(), section=8, merge=2, final=1)
+        discard.assert_called_once_with(self.job_id)
+        release.assert_called_once_with(self.models[-1].session)
+        self.assertEqual(during_close, [("done", "done")])
+        self.assert_done()
+        self.assert_report_status(200)
+        output = "\n".join(logs.output)
+        self.assertIn('operation="preview_discard"', output)
+        self.assertIn('operation="session_close"', output)
+        self.assertIn("job_finished ", output)
+        self.assertNotIn("PRIVATE_", output)
+        metrics = self.store.metrics(self.job_id)
+        self.restart()
+        self.assert_done()
+        self.assert_report_status(200)
+        self.assertEqual(self.store.metrics(self.job_id), metrics)
+        self.assertEqual(len(self.models), 1)
+
+    def test_terminal_database_faults_rollback_and_recover_the_last_attempt(self):
+        self.settings = replace(self.settings, max_job_attempts=2)
+        self.bind_application()
+        for table, column, fault in (
+            ("job_steps", "status", "ABORT, 'PRIVATE_TERMINAL_FAILURE'"),
+            ("job_runs", "provenance", "ABORT, 'PRIVATE_TERMINAL_FAILURE'"),
+            ("job_runs", "status", "ABORT, 'PRIVATE_TERMINAL_FAILURE'"),
+            ("jobs", "status", "ABORT, 'PRIVATE_TERMINAL_FAILURE'"),
+            ("jobs", "status", "IGNORE"),
+        ):
+            with self.subTest(table=table, column=column, fault=fault):
+                self.create()
+                self.failure = ("final", 1, "output_limit")
+                self.assert_calls(self.execute(), section=8, merge=2, final=1)
+                original_attempt = self.steps()[0]
+                self.resume(final_tokens=512)
+                selected = self.store.load_config(self.job_id)
+                directory = self.store.job_dir(self.job_id)
+                previous = b"# Historical report\n"
+                (directory / REPORT_FILE).write_bytes(previous)
+                saving = " AND NEW.stage='saving'" if table == "job_steps" else ""
+                with self.store.connect() as con:
+                    con.execute(f"""CREATE TRIGGER terminal_fault BEFORE UPDATE OF {column}
+                        ON {table} WHEN NEW.status='done'{saving}
+                        BEGIN SELECT RAISE({fault}); END""")
+                error_type = (
+                    RuntimeError if fault == "IGNORE" else sqlite3.IntegrityError
+                )
+                with self.assertLogs(log, level="ERROR") as logs:
+                    error = self.execute_observing_error()
+                self.assertIsInstance(error, error_type)
+                self.assertNotIn("PRIVATE_", "\n".join(logs.output))
+                pending = self.assert_publication_pending()
+                self.assertEqual(pending["revision"], 1)
+                self.assertEqual(
+                    pending["config_fingerprint"], config.fingerprint(selected)
+                )
+                self.assertEqual(pending["sha256"], file_hash(directory / REPORT_FILE))
+                self.assertEqual(self.store.attempt_count(self.job_id), 2)
+                archive = (
+                    directory
+                    / "previous_reports"
+                    / (hashlib.sha256(previous).hexdigest() + ".md")
+                )
+                saved_inode = archive.stat().st_ino
+                self.assertEqual(archive.read_bytes(), previous)
+                calls, models = len(self.calls), len(self.models)
+
+                # Another terminal write failure during startup rolls back recovery too.
+                with self.assertRaises(error_type):
+                    self.store.initialize()
+                self.assertEqual(
+                    tuple(self.assert_publication_pending()), tuple(pending)
+                )
+                with self.store.connect() as con:
+                    con.execute("DROP TRIGGER terminal_fault")
+                self.restart()
+                self.assert_done()
+                self.assert_report_status(200)
+                self.assertIsNone(self.publication())
+                metrics = self.store.metrics(self.job_id)
+                completed, historical = metrics["runs"]
+                self.assertEqual(completed["id"], pending["run_id"])
+                self.assertEqual(completed["provenance"]["generation_calls"], 1)
+                self.assertEqual(historical, original_attempt)
+                self.assertEqual(
+                    self.store.load_attempt_config(self.job_id, completed["id"]),
+                    selected,
+                )
+                self.assertEqual(
+                    self.store.load_attempt_config(self.job_id, historical["id"]),
+                    self.original,
+                )
+                self.assertEqual(self.store.load_config(self.job_id), selected)
+                self.restart()
+                self.assertEqual(self.store.metrics(self.job_id), metrics)
+                self.assertEqual(list(archive.parent.iterdir()), [archive])
+                self.assertEqual(archive.stat().st_ino, saved_inode)
+                self.assertEqual((len(self.calls), len(self.models)), (calls, models))
+
+    def test_crash_after_report_publication_recovers_without_a_new_attempt(self):
+        self.settings = replace(self.settings, max_job_attempts=1)
+        self.bind_application()
+        self.create()
+        with (
+            patch.object(self.store, "complete_report", side_effect=PublicationCrash),
+            self.assertRaises(PublicationCrash),
+        ):
+            self.execute()
+        pending = self.assert_publication_pending()
+        calls = list(self.calls)
+        report = self.store.job_dir(self.job_id) / REPORT_FILE
+        published = report.read_bytes()
+        self.restart()
+        self.assert_done()
+        attempt, _ = self.steps()
+        self.assertEqual(attempt["id"], pending["run_id"])
+        self.assertEqual(
+            self.store.load_attempt_config(self.job_id, attempt["id"]), self.original
+        )
+        self.assertEqual(self.store.attempt_count(self.job_id), 1)
+        self.assertEqual(self.calls, calls)
+        self.assertEqual(len(self.models), 1)
+        with self.client.get(f"/api/jobs/{self.job_id}/report") as response:
+            self.assertEqual((response.status_code, response.data), (200, published))
+        self.assertFalse((report.parent / "previous_reports").exists())
+
+    def test_crash_before_report_rename_rejects_a_byte_identical_previous_report(self):
+        self.settings = replace(self.settings, max_job_attempts=2)
+        self.bind_application()
+        self.create()
+        self.execute()
+        path = self.store.job_dir(self.job_id) / REPORT_FILE
+        previous = path.read_bytes()
+        original_inode = path.stat().st_ino
+        self.store.update_job(self.job_id, status="failed")
+        self.retry()
+        replace_file = os.replace
+
+        def stop_before_rename(source, destination):
+            if destination == path:
+                self.assertEqual(Path(source).read_bytes(), previous)
+                raise PublicationCrash()
+            replace_file(source, destination)
+
+        with (
+            patch.object(files.os, "replace", side_effect=stop_before_rename),
+            self.assertRaises(PublicationCrash),
+        ):
+            self.execute()
+        pending = self.assert_publication_pending()
+        self.assertEqual(pending["sha256"], file_hash(path))
+        self.assertEqual(path.stat().st_ino, original_inode)
+        self.restart()
+        self.assertIsNone(self.publication())
+        attempt, steps = self.steps()
+        self.assertEqual(attempt["status"], "interrupted")
+        self.assertEqual(steps["report"]["status"], "interrupted")
+        self.assertEqual(self.store.get_job(self.job_id)["status"], "queued")
+        self.assert_report_status(409)
+        self.assertEqual(self.execute(), [])
+        self.assertEqual(self.store.get_job(self.job_id)["error_code"], "retry_limit")
+        self.assertEqual(len(self.models), 2)
+        self.assertEqual(self.store.attempt_count(self.job_id), 2)
+        self.assertEqual(path.read_bytes(), previous)
+        self.assert_report_status(409)
+
+    def test_recovery_rejects_unverified_file_or_stale_ownership(self):
+        self.settings = replace(self.settings, max_job_attempts=1)
+        self.bind_application()
+        for invalid in ("corrupt", "missing", "symlink", "revision", "attempt"):
+            with self.subTest(invalid=invalid):
+                self.create()
+                with (
+                    patch.object(
+                        self.store, "complete_report", side_effect=PublicationCrash
+                    ),
+                    self.assertRaises(PublicationCrash),
+                ):
+                    self.execute()
+                pending = self.assert_publication_pending()
+                path = self.store.job_dir(self.job_id) / REPORT_FILE
+                if invalid == "corrupt":
+                    info = path.stat()
+                    path.write_bytes(b"!" + path.read_bytes()[1:])
+                    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+                    self.assertEqual(
+                        files.report_file_identity(path.stat()),
+                        pending["file_identity"],
+                    )
+                elif invalid == "missing":
+                    path.unlink()
+                elif invalid == "symlink":
+                    target = path.with_name("external.md")
+                    path.rename(target)
+                    path.symlink_to(target)
+                    self.assertEqual(file_hash(target), pending["sha256"])
+                elif invalid == "revision":
+                    revision = self.store.save_config_revision(
+                        self.job_id, {**self.original, "final_tokens": 512}
+                    )
+                    with self.store.connect() as con:
+                        con.execute(
+                            "INSERT INTO job_config_selections VALUES (?, ?)",
+                            (self.job_id, revision),
+                        )
+                else:
+                    self.store.start_attempt(self.job_id, "").finish("failed")
+
+                count, models = self.store.attempt_count(self.job_id), len(self.models)
+                self.restart()
+                self.assertEqual(self.store.get_job(self.job_id)["status"], "queued")
+                self.assertIsNone(self.publication())
+                self.assert_report_status(409)
+                history = self.store.metrics(self.job_id)
+                run = next(
+                    run for run in history["runs"] if run["id"] == pending["run_id"]
+                )
+                step = next(
+                    step
+                    for step in history["steps"]
+                    if step["id"] == pending["step_id"]
+                )
+                self.assertEqual(
+                    (run["status"], step["status"]), ("interrupted", "interrupted")
+                )
+                self.assertEqual(
+                    self.store.load_attempt_config(self.job_id, run["id"]),
+                    self.original,
+                )
+                self.assertEqual(self.execute(), [])
+                self.assertEqual(
+                    self.store.get_job(self.job_id)["error_code"], "retry_limit"
+                )
+                self.assertEqual(self.store.attempt_count(self.job_id), count)
+                self.assertEqual(len(self.models), models)
+                self.assert_report_status(409)
+
+    def test_committed_cancellation_wins_immediately_before_terminal_write(self):
+        for crash in (False, True):
+            with self.subTest(crash=crash):
+                self.create()
+                complete = self.store.complete_report
+
+                def cancel(job_id, run_id, crash=crash, complete=complete):
+                    response = self.client.post(f"/api/jobs/{job_id}/cancel")
+                    self.assertEqual(response.status_code, 202)
+                    self.assertTrue(self.store.read_cancellation(job_id))
+                    if crash:
+                        raise PublicationCrash()
+                    complete(job_id, run_id)
+
+                with patch.object(self.store, "complete_report", side_effect=cancel):
+                    if crash:
+                        with self.assertRaises(PublicationCrash):
+                            self.execute()
+                        self.assert_publication_pending(phase="cancelling")
+                    else:
+                        self.assertIsInstance(self.execute_observing_error(), Cancelled)
+                        self.assertEqual(
+                            self.store.get_job(self.job_id)["status"], "cancelled"
+                        )
+                        self.assert_report_status(409)
+                self.restart()
+                job = self.store.get_job(self.job_id)
+                self.assertEqual(
+                    (job["status"], job["cancel_requested"]), ("cancelled", 1)
+                )
+                attempt, steps = self.steps()
+                status = "interrupted" if crash else "cancelled"
+                self.assertEqual(
+                    (attempt["status"], steps["report"]["status"]), (status, status)
+                )
+                self.assertEqual(
+                    self.store.load_attempt_config(self.job_id, attempt["id"]),
+                    self.original,
+                )
+                self.assertIsNone(self.publication())
+                self.assert_report_status(409)
+                self.assertIsNone(self.store.claim_next_job())
+
+    def test_worker_failure_recording_keeps_the_primary_exception_and_publication(self):
+        self.settings = replace(self.settings, max_job_attempts=1)
+        self.bind_application()
+        self.create()
+        primary = sqlite3.OperationalError("PRIVATE_TERMINAL_FAILURE")
+        update = self.store.update_job
+
+        def fail_recording(job_id, **values):
+            if values.get("status") == "failed":
+                raise OSError("PRIVATE_WORKER_FAILURE")
+            update(job_id, **values)
+
+        self.assertEqual(self.store.claim_next_job(), self.job_id)
+        with (
+            patch.object(self.store, "complete_report", side_effect=primary),
+            patch.object(self.store, "update_job", side_effect=fail_recording),
+            self.assertRaises(sqlite3.OperationalError) as raised,
+            self.assertLogs(log, level="ERROR") as logs,
+        ):
+            self.services.worker.run_claimed(self.job_id)
+        self.assertIs(raised.exception, primary)
+        output = "\n".join(logs.output)
+        self.assertIn("worker_failure_recording_failed", output)
+        self.assertNotIn("PRIVATE_", output)
+        pending = self.assert_publication_pending()
+        self.restart()
+        self.assert_done()
+        self.assert_report_status(200)
+        self.assertEqual(self.steps()[0]["id"], pending["run_id"])
+        self.assertEqual(self.store.attempt_count(self.job_id), 1)
+        self.assertEqual(len(self.models), 1)
+
+    def test_preview_checkpoint_failure_keeps_the_primary_generation_error(self):
+        self.create()
+        primary = Cancelled()
+        checkpoint = pipeline.JobRun._write_preview
+
+        def fail_checkpoint(run, phase, **fields):
+            if fields.get("active") is False and "started_at" in fields:
+                raise ValueError("PRIVATE_CHECKPOINT_FAILURE")
+            checkpoint(run, phase, **fields)
+
+        with (
+            patch.object(ResumeStreamModel, "complete", side_effect=primary),
+            patch.object(pipeline.JobRun, "_write_preview", new=fail_checkpoint),
+            self.assertLogs(log, level="ERROR") as logs,
+        ):
+            self.assertIs(self.execute_observing_error(), primary)
+        self.assertIn("preview_checkpoint_failed", "\n".join(logs.output))
+        self.assertEqual(self.store.get_job(self.job_id)["status"], "cancelled")
+
+    def test_prepublication_cleanup_failures_are_independent_and_reach_the_worker(self):
         provenance_error = OSError("PRIVATE_PROVENANCE_ERROR")
         close_error = OSError("PRIVATE_CLOSE_ERROR")
         finish_error = OSError("PRIVATE_FINISH_ERROR")
@@ -363,16 +804,12 @@ class PipelineResumeTests(unittest.TestCase):
         record_finish = Recorder.finish
         for (
             scenario,
-            expected_error,
-            recorded_status,
             durable_status,
             generation_calls,
         ) in (
-            ("initial_provenance", provenance_error, "failed", "failed", 0),
-            ("final_provenance", provenance_error, "failed", "failed", 11),
-            ("close", close_error, "failed", "failed", 11),
-            ("finish", finish_error, "done", "running", 11),
-            ("combined", provenance_error, "failed", "running", 11),
+            ("initial_provenance", "failed", 0),
+            ("publication_metadata", "failed", 11),
+            ("combined", "running", 11),
         ):
             with self.subTest(scenario=scenario):
                 self.create()
@@ -380,13 +817,16 @@ class PipelineResumeTests(unittest.TestCase):
 
                 def provenance(recorder, value, scenario=scenario):
                     final = "generation_calls" in value
-                    if (final and scenario in ("final_provenance", "combined")) or (
+                    if (final and scenario == "combined") or (
                         not final and scenario == "initial_provenance"
                     ):
                         raise provenance_error
                     record_provenance(recorder, value)
 
                 with (
+                    patch.object(
+                        Recorder, "prepare_report", side_effect=provenance_error
+                    ),
                     patch.object(
                         Recorder, "provenance", autospec=True, side_effect=provenance
                     ) as record,
@@ -398,18 +838,17 @@ class PipelineResumeTests(unittest.TestCase):
                     ) as close,
                     self.assertLogs(log, level="INFO") as logs,
                 ):
-                    if scenario in ("finish", "combined"):
+                    if scenario == "combined":
                         finish.side_effect = finish_error
-                    if scenario in ("close", "combined"):
                         close.side_effect = close_error
-                    self.assertIs(self.execute_observing_error(), expected_error)
+                    self.assertIs(self.execute_observing_error(), provenance_error)
                 self.assertEqual(len(self.calls) - first_call, generation_calls)
                 self.assertEqual(record.call_count, 2)
                 self.assertEqual(
                     record.call_args.args[1]["generation_calls"], generation_calls
                 )
                 close.assert_called_once_with(self.models[-1].session)
-                finish.assert_called_once_with(ANY, recorded_status)
+                finish.assert_called_once_with(ANY, "failed")
                 attempt, _ = self.steps()
                 self.assertEqual(attempt["status"], durable_status)
                 self.assertEqual(
@@ -417,6 +856,9 @@ class PipelineResumeTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     self.store.get_job(self.job_id)["error_code"], "analysis_failed"
+                )
+                self.assertFalse(
+                    (self.store.job_dir(self.job_id) / REPORT_FILE).exists()
                 )
                 log_output = "\n".join(logs.output)
                 self.assertNotIn("job_finished ", log_output)
@@ -507,7 +949,9 @@ class PipelineResumeTests(unittest.TestCase):
         self.resume(analysis_tokens=512)
         selected = self.store.load_config(self.job_id)
         finish_error = OSError("Controlled finalization failure")
+        save_error = ProcessingError("save_error", "Controlled prepublication failure.")
         with (
+            patch.object(pipeline, "report_filename", side_effect=save_error),
             patch.object(
                 Recorder, "finish", autospec=True, side_effect=finish_error
             ) as finish,
@@ -516,8 +960,8 @@ class PipelineResumeTests(unittest.TestCase):
             ) as close,
             self.assertLogs(log, level="ERROR"),
         ):
-            self.assertIs(self.execute_observing_error(), finish_error)
-        finish.assert_called_once_with(ANY, "done")
+            self.assertIs(self.execute_observing_error(), save_error)
+        finish.assert_called_once_with(ANY, "failed")
         close.assert_called_once_with(self.models[-1].session)
         attempt, _ = self.steps()
         self.assertEqual(attempt["status"], "running")
@@ -779,6 +1223,9 @@ class PipelineResumeTests(unittest.TestCase):
 
     def fail_saving(self):
         self.create()
+        path = self.store.job_dir(self.job_id) / REPORT_FILE
+        previous = b"# Previous analysis\n\nHistorical report bytes.\n"
+        path.write_bytes(previous)
         with patch.object(
             pipeline,
             "report_filename",
@@ -786,6 +1233,7 @@ class PipelineResumeTests(unittest.TestCase):
         ):
             self.assert_calls(self.execute(), section=8, merge=2, final=1)
         self.assertEqual(self.store.get_job(self.job_id)["status"], "failed")
+        self.assertEqual(path.read_bytes(), previous)
 
     def test_completed_final_reused_after_save_failure_and_previous_report_archived(
         self,
@@ -1212,16 +1660,19 @@ class PipelineResumeTests(unittest.TestCase):
                         con.execute("PRAGMA foreign_key_check").fetchall(), []
                     )
 
-    def test_restart_after_report_publication_before_completion_reuses_final(self):
+    def test_restart_before_report_publication_reuses_final_and_archives_previous_report(
+        self,
+    ):
         self.create()
         self.failure = ("final", 1, "output_limit")
         self.assert_calls(self.execute(), section=8, merge=2, final=1)
         before = self.preserved()
         self.resume(final_tokens=512)
         selected = self.store.load_config(self.job_id)
+        directory = self.store.job_dir(self.job_id)
+        (directory / REPORT_FILE).write_bytes(b"# Previous report\n")
         with patch.object(pipeline, "report_filename", side_effect=WorkerStopping()):
             self.assert_calls(self.execute(), final=1)
-        directory = self.store.job_dir(self.job_id)
         report = (directory / REPORT_FILE).read_bytes()
         digest = file_hash(directory / REPORT_FILE)
         interrupted, steps = self.steps()

@@ -276,6 +276,25 @@ def _index_step_run_references(con):
     con.execute("CREATE INDEX IF NOT EXISTS job_steps_by_run ON job_steps(run_id)")
 
 
+def _add_report_publications(con):
+    """Version 8: record the exact publication that can finish a running attempt."""
+    con.execute("""CREATE TABLE IF NOT EXISTS report_publications (
+        job_id TEXT PRIMARY KEY NOT NULL,
+        run_id INTEGER NOT NULL,
+        step_id INTEGER NOT NULL UNIQUE REFERENCES job_steps(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL CHECK (revision >= 0),
+        config_fingerprint TEXT NOT NULL,
+        report_name TEXT NOT NULL,
+        file_identity TEXT NOT NULL,
+        file_size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        provenance TEXT NOT NULL,
+        step_duration_ms REAL NOT NULL,
+        run_duration_ms REAL NOT NULL,
+        FOREIGN KEY (job_id, run_id) REFERENCES job_runs(job_id, id) ON DELETE CASCADE
+    )""")
+
+
 # Ordered (version, migration) pairs. Append only; never edit a released migration.
 MIGRATIONS = (
     (1, _create_jobs),
@@ -285,6 +304,7 @@ MIGRATIONS = (
     (5, _add_configuration_revisions),
     (6, _index_attempt_configuration_references),
     (7, _index_step_run_references),
+    (8, _add_report_publications),
 )
 
 

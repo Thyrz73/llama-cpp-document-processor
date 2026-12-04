@@ -8,7 +8,7 @@ JobRun.execute() runs these steps in order:
 4. analyze  ask the model for factual notes on each section;
 5. merge    consolidate notes, level by level, until they fit the final prompt;
 6. write    ask the model for the final Markdown report;
-7. save     publish the report and mark the job done.
+7. save     publish the report, then commit the job and attempt outcomes together.
 
 Steps 2 to 6 save their results as verified artifacts (artifacts.py), so a
 retry reuses finished work instead of calling the model again. Mechanical
@@ -16,6 +16,7 @@ checks (reliability.py) run on every generated text, including reused ones.
 """
 
 import copy
+import hashlib
 import json
 import logging
 import re
@@ -145,6 +146,8 @@ class JobRun:
         self.preview_payload: dict[str, Any] | None = None
         self.preview_persisted_at = float("-inf")
         self.calls = 0
+        self.saving_step: tuple[int, float] | None = None
+        self.report_prepared = False
         self.last_percent: int | None = None
         self.extraction_phase: str | None = None
         self.extraction_persisted_at = float("-inf")
@@ -173,8 +176,7 @@ class JobRun:
             raise
 
     def execute(self):
-        """Run every step, then record how the attempt ended and close the client."""
-        status = "failed"
+        """Run each step and hand successful completion to the job store."""
         try:
             self._prepare()
             extracted = self._extract()
@@ -194,16 +196,16 @@ class JobRun:
                 notes, final_text, evidence_limit, final_instruction, len(chunks)
             )
             self._save_report(final, extracted, len(chunks))
-        except WorkerStopping:
-            status = "interrupted"
+            self.model.check_cancelled()
+            self.store.complete_report(self.job_id, self.recorder.run_id)
+        except BaseException as exc:
+            self._record_unfinished_attempt(exc)
             raise
-        except Cancelled:
-            status = "cancelled"
-            raise
-        else:
-            status = "done"
         finally:
-            self._finalize_attempt(status)
+            self._cleanup(
+                "preview_discard", lambda: self.store.previews.discard(self.job_id)
+            )
+            self._cleanup("session_close", lambda: self.model.session.close())
         log.info(
             "job_finished job_id=%s pages=%d chunks=%d calls=%d",
             self.job_id,
@@ -212,9 +214,7 @@ class JobRun:
             self.calls,
         )
 
-    def _cleanup(
-        self, operation: str, action: Callable[[], None]
-    ) -> BaseException | None:
+    def _cleanup(self, operation: str, action: Callable[[], None]) -> None:
         """Attempt one cleanup action without logging private exception details."""
         try:
             action()
@@ -226,39 +226,38 @@ class JobRun:
                 operation=operation,
                 error_type=type(exc).__name__,
             )
-            return exc
-        return None
 
-    def _finalize_attempt(self, status: str) -> None:
-        """Release this attempt's resources and record its actual outcome once."""
-        preview_error = self._cleanup(
-            "preview_discard", lambda: self.store.previews.discard(self.job_id)
+    def _record_unfinished_attempt(self, exc: BaseException) -> None:
+        """Retain pending publications for recovery and record other failures."""
+        if isinstance(exc, Cancelled):
+            status, metrics = "cancelled", {"error_code": "cancelled"}
+        elif self.report_prepared:
+            # A failed terminal transaction leaves the saving step and run open.
+            # Recovery can verify the exact published inode before completing it.
+            return
+        elif isinstance(exc, WorkerStopping):
+            status, metrics = "interrupted", {"stop_category": "interrupted"}
+        else:
+            status, metrics = "failed", {"error_code": "report_save_failed"}
+        handle = self.saving_step
+        if handle is not None:
+            self._cleanup(
+                "step_end", lambda: self.recorder.end(handle, status, metrics)
+            )
+        self._cleanup(
+            "attempt_provenance", lambda: self.recorder.provenance(self._provenance())
         )
-        provenance_error = self._cleanup("attempt_provenance", self._record_provenance)
-        close_error = self._cleanup("session_close", lambda: self.model.session.close())
-        cleanup_error = preview_error or provenance_error or close_error
-        terminal_status = "failed" if status == "done" and cleanup_error else status
-        # Keep the running row if this write fails. The store's startup recovery
-        # owns interrupted rows, and Resume must still reject an active attempt.
-        finish_error = self._cleanup(
-            "attempt_finish", lambda: self.recorder.finish(terminal_status)
-        )
-        if status == "done":
-            error = cleanup_error or finish_error
-            if error is not None:
-                raise error
+        self._cleanup("attempt_finish", lambda: self.recorder.finish(status))
 
-    def _record_provenance(self) -> None:
+    def _provenance(self) -> dict:
         model = self.model
-        self.recorder.provenance(
-            {
-                **model.capabilities,
-                "tokenization_calls": model.tokenization_calls,
-                "tokenization_ms": model.tokenization_ms,
-                "tokenization_cache_hits": model.tokenization_cache_hits,
-                "generation_calls": self.calls,
-            }
-        )
+        return {
+            **model.capabilities,
+            "tokenization_calls": model.tokenization_calls,
+            "tokenization_ms": model.tokenization_ms,
+            "tokenization_cache_hits": model.tokenization_cache_hits,
+            "generation_calls": self.calls,
+        }
 
     # Steps --------------------------------------------------------------------
 
@@ -584,63 +583,43 @@ class JobRun:
         return final
 
     def _save_report(self, final, extracted, chunk_count):
-        """Publish the report with its header and warnings, then mark the job done.
-
-        A retry archives the previous report first. Marking the job done raises
-        Cancelled instead if a cancellation arrived in the meantime.
-        """
+        """Archive the previous report and publish the new file with recovery metadata."""
         self._phase("saving", "Saving report", 99)
         handle = self.recorder.start("saving", "report")
-        try:
-            header = prompts.report_header(
-                self.config,
-                self.job["filename"],
-                extracted["page_count"],
-                chunk_count,
-                extracted["missing"],
-                extracted["ocr_pages"],
+        self.saving_step = handle
+        header = prompts.report_header(
+            self.config,
+            self.job["filename"],
+            extracted["page_count"],
+            chunk_count,
+            extracted["missing"],
+            extracted["ocr_pages"],
+        )
+        report_text = (
+            header
+            + final
+            + "\n"
+            + reliability.report_warnings(
+                self.quality, prompts.deterministic_language(self.config)
             )
-            report_path = self.directory / REPORT_FILE
-            archive_report(self.directory, self.model.check_cancelled)
-            report_text = (
-                header
-                + final
-                + "\n"
-                + reliability.report_warnings(
-                    self.quality, prompts.deterministic_language(self.config)
-                )
-            )
-            atomic_text(report_path, report_text)
-            name = report_filename(final, self.job["filename"])
+        )
+        name = report_filename(final, self.job["filename"])
+        digest = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
+        archive_report(self.directory, self.model.check_cancelled)
+
+        def prepare(staged):
             self.model.check_cancelled()
-            self.store.update_job(
-                self.job_id,
-                status="done",
-                stage="Analysis completed",
-                phase_code="done",
-                error="",
-                error_code="",
-                report_name=name,
+            self.recorder.prepare_report(
+                handle,
+                name=name,
+                digest=digest,
+                staged=staged,
+                config_hash=self.artifacts.config_hash,
+                provenance=self._provenance(),
             )
-            event(
-                "report_saved",
-                job_id=self.job_id,
-                stage="saving",
-                filename=name,
-                bytes=report_path.stat().st_size,
-            )
-            self.recorder.end(handle, "done")
-        except Exception as exc:
-            if isinstance(exc, WorkerStopping):
-                status, metrics = "interrupted", {"stop_category": "interrupted"}
-            elif isinstance(exc, Cancelled):
-                status, metrics = "cancelled", {"error_code": "cancelled"}
-            else:
-                status, metrics = "failed", {"error_code": "report_save_failed"}
-            self._cleanup(
-                "step_end", lambda: self.recorder.end(handle, status, metrics)
-            )
-            raise
+            self.report_prepared = True
+
+        atomic_text(self.directory / REPORT_FILE, report_text, before_replace=prepare)
 
     # Helpers ------------------------------------------------------------------
 
@@ -895,7 +874,7 @@ class JobRun:
                         active=False,
                         metrics=dict(model.current_metrics),
                     )
-                except OSError as exc:
+                except Exception as exc:
                     failure("preview_checkpoint_failed", exc, job_id=self.job_id)
             raise
         # Public metrics contain counts only; detailed source values stay local.

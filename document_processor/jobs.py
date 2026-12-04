@@ -24,6 +24,7 @@ from . import database
 from .config import fingerprint, increase_budgets, public_config
 from .contracts import ArtifactHistory, ConfigurationRevision, PublicJobConfig
 from .errors import Cancelled, ProcessingError
+from .files import matches_report_publication, report_file_identity
 from .observability import event
 from .previews import PreviewCache
 from .report_text import REPORT_FILE as REPORT_FILE
@@ -133,7 +134,23 @@ class JobStore:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         event("workspace_ready", status="available")
         database.initialize(self.db_path)
+        recovered_reports = []
         with self.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            pending = con.execute(
+                "SELECT job_id, run_id FROM report_publications"
+            ).fetchall()
+            for job_id, run_id in pending:
+                try:
+                    report = self._complete_report(con, job_id, run_id)
+                except Cancelled:
+                    report = None
+                if report is None:
+                    con.execute(
+                        "DELETE FROM report_publications WHERE job_id=?", (job_id,)
+                    )
+                else:
+                    recovered_reports.append(report)
             # Interrupted records remain visible as attempts, rather than looking active forever.
             con.execute(
                 "UPDATE job_steps SET status='interrupted', finished_at=? WHERE status='running'",
@@ -155,6 +172,11 @@ class JobStore:
                 "UPDATE jobs SET status='queued', stage='Resuming after restart', queued_at=? "
                 "WHERE status='running'",
                 (utcnow(),),
+            )
+        for report in recovered_reports:
+            self._log_report_completion(report)
+            event(
+                "report_recovered", job_id=report["job_id"], attempt_id=report["run_id"]
             )
         for row in interrupted:
             event(
@@ -428,12 +450,14 @@ class JobStore:
             )
             self._insert_config(con, job_id, config)
 
-    def update_job(self, job_id, **values):
+    def update_job(self, job_id, *, worker_terminal=False, **values):
         """Store values and the update time for job_id.
 
         values maps UPDATABLE_COLUMNS to their new values. Becoming ``done``
         forces 100 percent and raises Cancelled instead if a cancellation was
-        requested in the meantime. An unknown ID creates no row.
+        requested in the meantime. An unknown ID creates no row. Worker error
+        handling only updates a running job; pending report completion owns
+        its eventual success or startup recovery.
         """
         if not values:
             return
@@ -443,6 +467,11 @@ class JobStore:
             raise ValueError("Unsupported job update field")
         values["updated_at"] = utcnow()
         parts = ", ".join(f"{k}=?" for k in values)
+        where = "id=?"
+        if worker_terminal:
+            where += " AND status='running'"
+            if values["status"] == "failed":
+                where += " AND NOT EXISTS (SELECT 1 FROM report_publications WHERE job_id=jobs.id)"
         with self.connect() as con:
             if values.get("status") == "done":
                 con.execute("BEGIN IMMEDIATE")
@@ -451,9 +480,11 @@ class JobStore:
                 ).fetchone()
                 if row and row["cancel_requested"]:
                     raise Cancelled()
-            con.execute(
-                f"UPDATE jobs SET {parts} WHERE id=?", [*values.values(), job_id]
-            )
+            changed = con.execute(
+                f"UPDATE jobs SET {parts} WHERE {where}", [*values.values(), job_id]
+            ).rowcount
+        if worker_terminal and not changed:
+            return
         if "status" in values:
             event(
                 "job_state",
@@ -476,6 +507,104 @@ class JobStore:
                 "UPDATE jobs SET report_name=? WHERE id=? AND report_name IS NULL",
                 (name, job_id),
             )
+
+    def complete_report(self, job_id, run_id):
+        """Publish the successful job, saving step and attempt outcome together."""
+        with self.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            report = self._complete_report(con, job_id, run_id)
+            if report is None:
+                raise RuntimeError("The published report could not be verified.")
+        self._log_report_completion(report)
+
+    def _complete_report(self, con, job_id, run_id):
+        """Complete only the current attempt's exact report inside the write transaction."""
+        report = con.execute(
+            """SELECT p.*, j.cancel_requested
+            FROM report_publications p
+            JOIN jobs j ON j.id=p.job_id AND j.status='running'
+            JOIN job_runs r ON r.id=p.run_id AND r.job_id=p.job_id
+                AND r.status='running' AND r.finished_at IS NULL
+            JOIN job_steps s ON s.id=p.step_id AND s.run_id=p.run_id AND s.job_id=p.job_id
+                AND s.stage='saving' AND s.step_key='report'
+                AND s.status='running' AND s.finished_at IS NULL
+            LEFT JOIN job_run_config_revisions pin ON pin.run_id=r.id AND pin.job_id=p.job_id
+            LEFT JOIN job_config_selections sel ON sel.job_id=p.job_id
+            WHERE p.job_id=? AND p.run_id=?
+                AND p.run_id=(SELECT MAX(id) FROM job_runs WHERE job_id=p.job_id)
+                AND p.revision=COALESCE(pin.revision, 0) AND p.revision=COALESCE(sel.revision, 0)
+                AND NOT EXISTS (SELECT 1 FROM job_steps
+                    WHERE run_id=p.run_id AND id<>p.step_id AND status NOT IN ('done','reused'))""",
+            (job_id, run_id),
+        ).fetchone()
+        if report is None:
+            return None
+        if report["cancel_requested"]:
+            raise Cancelled()
+        try:
+            config = self._config_row(con, job_id, report["revision"])
+            if config is None or config["fingerprint"] != report["config_fingerprint"]:
+                return None
+            self._decode_config(config)
+            directory = self.job_dir(job_id)
+        except (LookupError, ProcessingError):
+            return None
+        if not matches_report_publication(
+            directory, report["file_identity"], report["file_size"], report["sha256"]
+        ):
+            return None
+
+        finished = now()
+        step_metrics = {
+            "duration_ms": report["step_duration_ms"],
+            "duration_source": "application",
+        }
+        step_updated = con.execute(
+            "UPDATE job_steps SET status='done', finished_at=?, metrics=? WHERE id=?",
+            (finished, json.dumps(step_metrics), report["step_id"]),
+        ).rowcount
+        run_updated = con.execute(
+            "UPDATE job_runs SET status='done', finished_at=?, duration_ms=?, provenance=? WHERE id=?",
+            (finished, report["run_duration_ms"], report["provenance"], run_id),
+        ).rowcount
+        job_updated = con.execute(
+            """UPDATE jobs SET status='done', stage='Analysis completed', phase_code='done',
+            phase_args='{}', error='', error_code='', progress_percent=100, report_name=?,
+            updated_at=? WHERE id=?""",
+            (report["report_name"], utcnow(), job_id),
+        ).rowcount
+        consumed = con.execute(
+            "DELETE FROM report_publications WHERE job_id=?", (job_id,)
+        ).rowcount
+        if not step_updated == run_updated == job_updated == consumed == 1:
+            raise RuntimeError("The terminal report state could not be committed.")
+        return report
+
+    def _log_report_completion(self, report):
+        job_id = report["job_id"]
+        event("job_state", job_id=job_id, status="done", stage="done")
+        event(
+            "step_finished",
+            job_id=job_id,
+            stage="saving",
+            artifact="report",
+            status="done",
+            duration_ms=report["step_duration_ms"],
+        )
+        event(
+            "job_attempt_finished",
+            job_id=job_id,
+            attempt_id=report["run_id"],
+            status="done",
+            duration_ms=round(report["run_duration_ms"], 1),
+        )
+        event(
+            "report_saved",
+            job_id=job_id,
+            stage="saving",
+            filename=report["report_name"],
+            bytes=report["file_size"],
+        )
 
     def delete_job(self, job_id):
         """Delete a finished job's records; return None or an error code.
@@ -953,6 +1082,32 @@ class Recorder:
             **counts,
         )
 
+    def prepare_report(self, handle, *, name, digest, staged, config_hash, provenance):
+        """Record the exact staged report and terminal measurements before its rename."""
+        step_id, step_started = handle
+        current = time.monotonic()
+        with self.connect() as con:
+            con.execute(
+                """INSERT INTO report_publications (
+                    job_id, run_id, step_id, revision, config_fingerprint, report_name,
+                    file_identity, file_size, sha256, provenance, step_duration_ms, run_duration_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    self.job_id,
+                    self.run_id,
+                    step_id,
+                    self.config_revision,
+                    config_hash,
+                    name,
+                    report_file_identity(staged),
+                    staged.st_size,
+                    digest,
+                    json.dumps(provenance, allow_nan=False),
+                    round((current - step_started) * 1000, 3),
+                    (current - self.started) * 1000,
+                ),
+            )
+
     def finish(self, status):
         """Close an attempt without conflating its duration with queue waiting."""
         with self.connect() as con:
@@ -960,6 +1115,11 @@ class Recorder:
                 "UPDATE job_runs SET finished_at=?,status=?,duration_ms=? WHERE id=?",
                 (now(), status, (time.monotonic() - self.started) * 1000, self.run_id),
             )
+            if status == "cancelled":
+                con.execute(
+                    "DELETE FROM report_publications WHERE job_id=? AND run_id=?",
+                    (self.job_id, self.run_id),
+                )
         event(
             "job_attempt_finished",
             job_id=self.job_id,
@@ -977,6 +1137,8 @@ def metrics(connect, job_id, limit=200, before=None):
     following page.
     """
     with connect() as con:
+        # A report can commit between queries. Read its run and steps together.
+        con.execute("BEGIN")
         runs = [
             dict(row)
             for row in con.execute(

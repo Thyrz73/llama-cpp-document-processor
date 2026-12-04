@@ -1,5 +1,6 @@
 """Small file helpers shared by the job store, the artifacts and the pipeline."""
 
+import errno
 import hashlib
 import json
 import logging
@@ -16,7 +17,7 @@ from .observability import current_job_id, event
 from .report_text import REPORT_FILE
 
 
-def atomic_text(path, text):
+def atomic_text(path, text, *, before_replace=None):
     """Replace path with UTF-8 text atomically: readers never see a partial file.
 
     A private, exclusively created temporary in the destination directory is
@@ -28,7 +29,9 @@ def atomic_text(path, text):
     stable during creation, replacement and cleanup. This does not protect
     against an actor who can concurrently rename those directories or entries.
     Replacement is atomic on the same filesystem, without a power-loss fsync
-    guarantee. I/O errors are logged, then raised.
+    guarantee. A before_replace callback receives the closed temporary file's
+    stat result and can persist publication metadata before the rename.
+    I/O errors are logged, then raised.
     """
     path = Path(path)
     try:
@@ -42,6 +45,8 @@ def atomic_text(path, text):
         ) as tmp:
             tmp.write(text)
             tmp.close()
+            if before_replace is not None:
+                before_replace(os.stat(tmp.name, follow_symlinks=False))
             os.replace(tmp.name, path)
     except OSError as exc:
         event(
@@ -136,6 +141,39 @@ def _copy_digest(
     if source.read(1) or before != _file_state(source):
         raise ValueError("Report changed during archiving.")
     return digest.hexdigest()
+
+
+def report_file_identity(info: os.stat_result) -> str:
+    """Identify the staged inode using fields preserved by a same-directory rename."""
+    return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}"
+
+
+def matches_report_publication(
+    directory: Path, identity: str, size: int, digest: str
+) -> bool:
+    """Check the exact renamed file and its bytes through an anchored descriptor."""
+    try:
+        with (
+            _directory(directory.parent) as jobs,
+            _directory(directory.name, jobs) as job,
+            _regular_file(job, REPORT_FILE) as report,
+        ):
+            info = os.fstat(report.fileno())
+            return (
+                info.st_size == size
+                and report_file_identity(info) == identity
+                and _copy_digest(report, None, lambda: None) == digest
+                and report_file_identity(
+                    os.stat(REPORT_FILE, dir_fd=job, follow_symlinks=False)
+                )
+                == identity
+            )
+    except ValueError:
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO):
+            return False
+        raise
 
 
 def archive_report(directory: Path, check_cancelled: Callable[[], None]) -> None:

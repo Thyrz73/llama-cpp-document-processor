@@ -902,10 +902,8 @@ class HybridPreviewTests(unittest.TestCase):
         self.run._write_final = lambda *args: self.run._generate(
             "final", "instructions", "source", 100, [1]
         )
-        self.run._save_report = lambda *args: self.store.update_job(
-            self.identifier, status="done"
-        )
         self.run.execute()
+        self.assertEqual(self.store.get_job(self.identifier)["status"], "done")
         self.assertIsNone(self.store.previews.get(self.identifier))
         self.assertEqual(self.live()["content"], "l answer")
         self.assertFalse(self.live()["active"])

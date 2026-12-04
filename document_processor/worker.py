@@ -45,6 +45,7 @@ def record_failure(store, job_id, exc, *, after_attempt_id=None):
     )
     store.update_job(
         job_id,
+        worker_terminal=True,
         status="failed",
         stage="Error",
         phase_code="failed",
@@ -177,19 +178,29 @@ class Worker:
                 self.run_job(job_id, self.cancellation_requested)
             except WorkerStopping:
                 event("worker_job_interrupted", job_id=job_id, status="interrupted")
-            except Cancelled:
-                self.store.update_job(
-                    job_id,
-                    status="cancelled",
-                    stage="Cancelled",
-                    phase_code="cancelled",
-                    error="",
-                    error_code="cancelled",
-                )
             except Exception as exc:
-                # Keep the last preview to help diagnose the error.
-                record_failure(
-                    self.store, job_id, exc, after_attempt_id=after_attempt_id
-                )
+                try:
+                    if isinstance(exc, Cancelled):
+                        self.store.update_job(
+                            job_id,
+                            worker_terminal=True,
+                            status="cancelled",
+                            stage="Cancelled",
+                            phase_code="cancelled",
+                            error="",
+                            error_code="cancelled",
+                        )
+                    else:
+                        # Keep the last preview to help diagnose the error.
+                        record_failure(
+                            self.store, job_id, exc, after_attempt_id=after_attempt_id
+                        )
+                except Exception as recording_error:
+                    failure(
+                        "worker_failure_recording_failed",
+                        recording_error,
+                        job_id=job_id,
+                    )
+                    raise exc from None
             finally:
                 self._signals.pop(job_id, None)
