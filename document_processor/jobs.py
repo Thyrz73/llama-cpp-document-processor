@@ -568,10 +568,11 @@ class JobStore:
         """Queue a failed or cancelled job again; return (outcome, previous attempts).
 
         outcome is "queued", "limit" when the job used all its attempts, or
-        "conflict" when the job is not failed or cancelled. Jobs saved before
-        configuration snapshots use default_max_attempts. An explicit revision
-        is selected atomically with queueing (0 means the original); otherwise
-        the current selection is retained. Only stored revisions are accepted.
+        "conflict" when the job cannot restart or still has a running attempt.
+        Jobs saved before configuration snapshots use default_max_attempts.
+        An explicit revision is selected atomically with queueing (0 means the
+        original); otherwise the current selection is retained. Only stored
+        revisions are accepted.
         """
         with self.connect() as con:
             con.execute("BEGIN IMMEDIATE")
@@ -586,7 +587,8 @@ class JobStore:
                 if config_row
                 else default_max_attempts
             )
-            outcome, attempts = self._requeue(con, job_id, maximum)
+            attempt_state = self._requeue_attempt_state(con, job_id)
+            outcome, attempts = self._requeue(con, job_id, maximum, attempt_state)
             if outcome == "queued" and config_revision is not None:
                 self._select_revision(con, job_id, revision)
         if outcome == "queued":
@@ -612,11 +614,11 @@ class JobStore:
             ).fetchone()
             if row is None:
                 return "missing", 0, None, []
-            finishing = con.execute(
-                "SELECT 1 FROM job_runs WHERE job_id=? AND status='running' LIMIT 1",
-                (job_id,),
-            ).fetchone()
-            if row["status"] not in ("failed", "cancelled") or finishing:
+            if row["status"] not in ("failed", "cancelled"):
+                return "conflict", 0, None, []
+            attempt_state = self._requeue_attempt_state(con, job_id)
+            # Resume checks for a finishing attempt before validating saved budgets.
+            if attempt_state["finishing"]:
                 return "conflict", 0, None, []
             saved = self._config_row(con, job_id, self._selected_revision(con, job_id))
             if saved is None:
@@ -624,7 +626,9 @@ class JobStore:
             config, validation_warnings = increase_budgets(
                 self._decode_config(saved), increases, capabilities
             )
-            outcome, attempts = self._requeue(con, job_id, config["max_attempts"])
+            outcome, attempts = self._requeue(
+                con, job_id, config["max_attempts"], attempt_state
+            )
             if outcome != "queued":
                 return outcome, attempts, None, []
             revision = self._insert_config_revision(con, job_id, config)
@@ -633,13 +637,22 @@ class JobStore:
         self._discard_public_config(job_id)
         return "queued", attempts, config, validation_warnings
 
-    def _requeue(self, con, job_id, maximum):
-        """Apply the shared attempt guard and queue reset in the caller's transaction."""
-        attempts = con.execute(
-            "SELECT COUNT(*) FROM job_runs WHERE job_id=?", (job_id,)
-        ).fetchone()[0]
+    def _requeue_attempt_state(self, con, job_id):
+        """Read attempt eligibility and count together inside the queue transaction."""
+        return con.execute(
+            "SELECT COUNT(*) AS attempts, COUNT(CASE WHEN status='running' THEN 1 END) AS finishing "
+            "FROM job_runs WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+
+    def _requeue(self, con, job_id, maximum, attempt_state):
+        """Guard and reset the queue using attempt state from the same transaction."""
+        attempts = attempt_state["attempts"]
+        # Retry has always reported an exhausted attempt budget before a state conflict.
         if attempts >= maximum:
             return "limit", attempts
+        if attempt_state["finishing"]:
+            return "conflict", attempts
         changed = con.execute(
             """UPDATE jobs SET status='queued', error='', error_code='', stage='Retrying',
             phase_code='queued', phase_args='{}', cancel_requested=0, queued_at=?, updated_at=?

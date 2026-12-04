@@ -113,6 +113,7 @@ class ResumeApiTests(unittest.TestCase):
                     "job_config_selections",
                     "job_runs",
                     "job_run_config_revisions",
+                    "job_steps",
                 )
             }
 
@@ -477,6 +478,86 @@ class ResumeApiTests(unittest.TestCase):
             self.post(identifier, json={"merge_tokens": 4096}).status_code, 200
         )
 
+    def test_unfinished_attempt_blocks_both_restarts_until_startup_recovery(self):
+        for status in ("failed", "cancelled"):
+            for action in ("retry", "resume"):
+                with self.subTest(status=status, action=action):
+                    identifier = self.create()
+                    original = self.store.load_config(identifier)
+                    selected = {
+                        **original,
+                        "merge_tokens": original["merge_tokens"] + 128,
+                    }
+                    revision = self.store.save_config_revision(identifier, selected)
+                    self.assertEqual(
+                        self.store.requeue(identifier, 2, config_revision=revision),
+                        ("queued", 0),
+                    )
+                    recorder = self.store.start_attempt(identifier, jobs.utcnow())
+                    recorder.start("merging", "merge.md")
+                    self.store.update_job(
+                        identifier,
+                        status=status,
+                        cancel_requested=int(status == "cancelled"),
+                        error="Previous failure",
+                        error_code="stream_error",
+                    )
+                    directory = self.store.job_dir(identifier)
+                    preview = {"content": "Saved partial output", "active": False}
+                    (directory / jobs.PREVIEW_FILE).write_text(
+                        json.dumps(preview), encoding="utf-8"
+                    )
+                    (directory / jobs.REPORT_FILE).write_bytes(b"Saved report")
+                    self.store.previews.put(identifier, preview, 200)
+                    cached = self.store.previews.get(identifier)
+                    self.assertIsNotNone(cached)
+                    files = {path: path.read_bytes() for path in directory.iterdir()}
+                    before = self.snapshot()
+                    base = f"/api/jobs/{identifier}"
+                    budgets = {"final_tokens": selected["final_tokens"] + 128}
+
+                    for endpoint, options in (
+                        ("resume", {"json": budgets}),
+                        ("retry", {}),
+                    ):
+                        response = self.client.post(f"{base}/{endpoint}", **options)
+                        self.assertEqual(
+                            (response.status_code, response.json.get("error_code")),
+                            (409, f"{endpoint}_conflict"),
+                        )
+                        self.assertEqual(self.snapshot(), before)
+                        self.assertEqual(
+                            {path: path.read_bytes() for path in directory.iterdir()},
+                            files,
+                        )
+                        self.assertEqual(self.store.previews.get(identifier), cached)
+                        self.wake.assert_not_called()
+
+                    self.store.initialize()
+                    self.assertEqual(self.store.get_job(identifier)["status"], status)
+                    metrics = self.store.metrics(identifier)
+                    run = metrics["runs"][0]
+                    self.assertEqual(run["id"], recorder.run_id)
+                    self.assertEqual(run["status"], "interrupted")
+                    self.assertIsNotNone(run["finished_at"])
+                    self.assertEqual(metrics["steps"][0]["status"], "interrupted")
+                    self.assertEqual(
+                        self.store.load_attempt_config(identifier, run["id"]), selected
+                    )
+                    options = {"json": budgets} if action == "resume" else {}
+                    response = self.client.post(f"{base}/{action}", **options)
+                    self.assertEqual(response.status_code, 200, response.json)
+                    self.assertEqual(self.store.get_job(identifier)["status"], "queued")
+                    self.assertEqual(
+                        self.store.load_config(identifier),
+                        {**selected, **budgets} if action == "resume" else selected,
+                    )
+                    self.assertEqual(
+                        self.store.load_config(identifier, revision=0), original
+                    )
+                    self.assertEqual(self.store.attempt_count(identifier), 1)
+                    self.wake.assert_called_once_with()
+
     def test_unknown_jobs_return_404_without_waking_the_worker(self):
         for identifier in ("a" * 32, "invalid-id"):
             with self.subTest(identifier=identifier):
@@ -484,8 +565,17 @@ class ResumeApiTests(unittest.TestCase):
 
     def test_saved_attempt_limits_include_interrupted_and_cancelled_runs(self):
         identifier = self.create()
-        for status in ("interrupted", "cancelled"):
-            self.store.start_attempt(identifier, jobs.utcnow()).finish(status)
+        self.store.start_attempt(identifier, jobs.utcnow()).finish("interrupted")
+        recorder = self.store.start_attempt(identifier, jobs.utcnow())
+        self.rejected(identifier, 409, "resume_conflict", json={"merge_tokens": 4096})
+        before = self.snapshot()
+        response = self.client.post(f"/api/jobs/{identifier}/retry")
+        self.assertEqual(
+            (response.status_code, response.json["error_code"]), (409, "retry_limit")
+        )
+        self.assertEqual(self.snapshot(), before)
+        self.wake.assert_not_called()
+        recorder.finish("cancelled")
         application = create_app(
             replace(self.settings, max_job_attempts=100), self.store
         )

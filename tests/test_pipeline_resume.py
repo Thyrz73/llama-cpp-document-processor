@@ -531,6 +531,11 @@ class PipelineResumeTests(unittest.TestCase):
             (response.status_code, response.json["error_code"]),
             (409, "resume_conflict"),
         )
+        response = self.client.post(f"/api/jobs/{self.job_id}/retry")
+        self.assertEqual(
+            (response.status_code, response.json.get("error_code")),
+            (409, "retry_conflict"),
+        )
         self.assertEqual(self.store.load_config(self.job_id), selected)
         self.assertEqual(self.steps()[0], attempt)
 
