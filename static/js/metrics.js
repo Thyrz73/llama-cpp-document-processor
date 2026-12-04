@@ -8,8 +8,8 @@ const CONTEXT = Symbol("metrics context");
 const seconds = (ms, fallback) =>
   ms == null ? fallback : (ms / 1000).toFixed(1);
 
-// Queue/configuration changes identify retries/resumes; recorded job updates
-// invalidate observations that may predate newer step or attempt measurements.
+// Queue and job changes track requeues and step progress. Attempt identity and
+// status also change independently of the job row, even within one timestamp.
 function version(job) {
   return JSON.stringify([
     job.id,
@@ -23,6 +23,7 @@ function version(job) {
     job.phase_args,
     job.progress_percent,
     job.latest_attempt_id,
+    job.latest_attempt_status,
     job.configuration,
   ]);
 }

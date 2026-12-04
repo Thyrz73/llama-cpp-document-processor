@@ -37,6 +37,13 @@ PREVIEW_FILE = "live_preview.json"
 PUBLIC_CONFIG_CACHE_SIZE = 256
 # Hard ceiling for cross-revision artifact lookup, including revision 0.
 MAX_ARTIFACT_REVISIONS = 32
+LATEST_ATTEMPT_COLUMNS = (
+    "attempt.id AS latest_attempt_id, attempt.status AS latest_attempt_status"
+)
+LATEST_ATTEMPT_JOIN = (
+    "LEFT JOIN job_runs AS attempt ON attempt.id=("
+    "SELECT id FROM job_runs WHERE job_id=jobs.id ORDER BY id DESC LIMIT 1) "
+)
 
 # Columns that update_job() may change; every other column is fixed at creation.
 UPDATABLE_COLUMNS = {
@@ -75,6 +82,8 @@ PUBLIC_COLUMNS = {
     "queued_at",
     "report_name",
     "question_custom",
+    "latest_attempt_id",
+    "latest_attempt_status",
 }
 
 
@@ -296,10 +305,16 @@ class JobStore:
             job["report_available"] = self.report_available(job["id"])
         return job
 
-    def get_job(self, job_id):
-        """Return the normalized job, or None; the private snapshot is not loaded."""
+    def get_job(self, job_id, *, include_attempt=False):
+        """Return the normalized job, optionally with its latest attempt, or None."""
+        query = "SELECT * FROM jobs WHERE id=?"
+        if include_attempt:
+            query = (
+                f"SELECT jobs.*, {LATEST_ATTEMPT_COLUMNS} FROM jobs {LATEST_ATTEMPT_JOIN}"
+                "WHERE jobs.id=?"
+            )
         with self.connect() as con:
-            row = con.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            row = con.execute(query, (job_id,)).fetchone()
         return None if row is None else self.serialize(row)
 
     def get_live_job(self, job_id):
@@ -307,13 +322,13 @@ class JobStore:
         with self.connect() as con:
             row = con.execute(
                 "SELECT jobs.*, (SELECT MAX(id) FROM job_runs WHERE job_id=jobs.id) "
-                "AS latest_attempt_id FROM jobs WHERE id=?",
+                "AS live_attempt_id FROM jobs WHERE id=?",
                 (job_id,),
             ).fetchone()
         return (
             (None, None)
             if row is None
-            else (self.serialize(row), row["latest_attempt_id"])
+            else (self.serialize(row), row["live_attempt_id"])
         )
 
     def failed_phase(self, job_id, after_attempt_id, error_code):
@@ -357,7 +372,7 @@ class JobStore:
         }
 
     def list_jobs(self, limit=100):
-        """Return the latest jobs with their public configuration, and whether any job is active.
+        """Return recent jobs with their latest attempt, public configuration and queue activity.
 
         The activity flag covers the whole queue, including older jobs outside
         the list, so the browser keeps polling while any job is queued or running.
@@ -373,7 +388,8 @@ class JobStore:
             con.execute("BEGIN")
             rows = con.execute(
                 "SELECT jobs.*, COALESCE(revisions.fingerprint, job_configs.fingerprint) "
-                "AS config_fingerprint FROM jobs "
+                f"AS config_fingerprint, {LATEST_ATTEMPT_COLUMNS} FROM jobs "
+                f"{LATEST_ATTEMPT_JOIN}"
                 "LEFT JOIN job_configs ON job_configs.job_id=jobs.id "
                 "LEFT JOIN job_config_selections AS selected ON selected.job_id=jobs.id "
                 "LEFT JOIN job_config_revisions AS revisions "

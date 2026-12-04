@@ -20,7 +20,7 @@ blueprint = Blueprint("jobs", __name__)
 
 @blueprint.get("/api/jobs")
 def list_jobs():
-    """Return the 100 most recent jobs and activity across the whole queue.
+    """Return the 100 most recent jobs with attempt state and whole-queue activity.
 
     has_active_jobs includes older jobs outside the visible list so the
     browser keeps polling while any job is queued or running.
@@ -34,9 +34,9 @@ def list_jobs():
 
 @blueprint.get("/api/jobs/<job_id>")
 def job_info(job_id):
-    """Return job_id and its verified public configuration, or HTTP 404."""
+    """Return the job, latest attempt and verified public configuration, or HTTP 404."""
     services = get_services()
-    job = services.store.get_job(job_id)
+    job = services.store.get_job(job_id, include_attempt=True)
     if not job:
         abort(404)
     config = services.store.load_config(job_id)

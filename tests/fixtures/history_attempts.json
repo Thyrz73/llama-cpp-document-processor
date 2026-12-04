@@ -1,0 +1,513 @@
+{
+  "changes": {
+    "finished": {
+      "configuration": {
+        "analysis_tokens": 1000,
+        "chunk_tokens": 3000,
+        "concurrency": 1,
+        "context_tokens": 16384,
+        "customized": false,
+        "detail_level": "standard",
+        "final_tokens": 1800,
+        "fingerprint": "db2b608b30de717283402c135135dab2a7ab00d374b9077777e66559a58fb076",
+        "max_calls": 500,
+        "merge_tokens": 1456,
+        "min_p": null,
+        "profile": "legacy",
+        "profile_version": 2,
+        "report_language": "auto",
+        "schema_version": 1,
+        "step_timeout_seconds": 21600,
+        "temperature": 0.2,
+        "thinking_final": "inherit",
+        "thinking_merge": "inherit",
+        "thinking_section": "inherit",
+        "top_k": null,
+        "top_p": null,
+        "warnings": [
+          "engine_context_unknown"
+        ]
+      },
+      "latest_attempt_id": 3
+    },
+    "finishing": {
+      "configuration": {
+        "analysis_tokens": 1000,
+        "chunk_tokens": 3000,
+        "concurrency": 1,
+        "context_tokens": 16384,
+        "customized": false,
+        "detail_level": "standard",
+        "final_tokens": 1800,
+        "fingerprint": "db2b608b30de717283402c135135dab2a7ab00d374b9077777e66559a58fb076",
+        "max_calls": 500,
+        "merge_tokens": 1456,
+        "min_p": null,
+        "profile": "legacy",
+        "profile_version": 2,
+        "report_language": "auto",
+        "schema_version": 1,
+        "step_timeout_seconds": 21600,
+        "temperature": 0.2,
+        "thinking_final": "inherit",
+        "thinking_merge": "inherit",
+        "thinking_section": "inherit",
+        "top_k": null,
+        "top_p": null,
+        "warnings": [
+          "engine_context_unknown"
+        ]
+      },
+      "latest_attempt_id": 3,
+      "latest_attempt_status": "running"
+    },
+    "queued_resume": {
+      "configuration": {
+        "analysis_tokens": 1000,
+        "chunk_tokens": 3000,
+        "concurrency": 1,
+        "context_tokens": 16384,
+        "customized": false,
+        "detail_level": "standard",
+        "final_tokens": 1800,
+        "fingerprint": "db2b608b30de717283402c135135dab2a7ab00d374b9077777e66559a58fb076",
+        "max_calls": 500,
+        "merge_tokens": 1456,
+        "min_p": null,
+        "profile": "legacy",
+        "profile_version": 2,
+        "report_language": "auto",
+        "schema_version": 1,
+        "step_timeout_seconds": 21600,
+        "temperature": 0.2,
+        "thinking_final": "inherit",
+        "thinking_merge": "inherit",
+        "thinking_section": "inherit",
+        "top_k": null,
+        "top_p": null,
+        "warnings": [
+          "engine_context_unknown"
+        ]
+      },
+      "error": "",
+      "error_code": "",
+      "latest_attempt_id": 2,
+      "phase_code": "queued",
+      "stage": "Retrying",
+      "status": "queued"
+    },
+    "queued_retry": {
+      "error": "",
+      "error_code": "",
+      "phase_code": "queued",
+      "stage": "Retrying",
+      "status": "queued"
+    },
+    "second": {
+      "latest_attempt_id": 2
+    }
+  },
+  "first": {
+    "has_active_jobs": false,
+    "jobs": [
+      {
+        "cancel_requested": 0,
+        "configuration": {
+          "analysis_tokens": 1000,
+          "chunk_tokens": 3000,
+          "concurrency": 1,
+          "context_tokens": 16384,
+          "customized": false,
+          "detail_level": "standard",
+          "final_tokens": 1800,
+          "fingerprint": "13a1e6523538062d4b15958ac5e09fab886e69c947c4be497dd035c2ad24a3c7",
+          "max_calls": 500,
+          "merge_tokens": 1200,
+          "min_p": null,
+          "profile": "legacy",
+          "profile_version": 2,
+          "report_language": "auto",
+          "schema_version": 1,
+          "step_timeout_seconds": 21600,
+          "temperature": 0.2,
+          "thinking_final": "inherit",
+          "thinking_merge": "inherit",
+          "thinking_section": "inherit",
+          "top_k": null,
+          "top_p": null,
+          "warnings": [
+            "engine_context_unknown"
+          ]
+        },
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "done_chunks": 0,
+        "error": "Backend unavailable.",
+        "error_code": "stream_error",
+        "filename": "study.pdf",
+        "id": "00000000000000000000000000000064",
+        "latest_attempt_id": 1,
+        "latest_attempt_status": "failed",
+        "pages": 0,
+        "phase_args": {},
+        "phase_code": "failed",
+        "progress_percent": 0,
+        "question": "Measure the samples.",
+        "question_custom": 1,
+        "queued_at": "2026-01-01T00:00:00+00:00",
+        "report_name": null,
+        "stage": "Failed",
+        "status": "failed",
+        "total_chunks": 0,
+        "updated_at": "2026-01-01T00:00:00+00:00"
+      },
+      {
+        "cancel_requested": 0,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "done_chunks": 0,
+        "error": "",
+        "error_code": "",
+        "filename": "legacy.pdf",
+        "id": "00000000000000000000000000000063",
+        "latest_attempt_id": null,
+        "latest_attempt_status": null,
+        "pages": 0,
+        "phase_args": {},
+        "phase_code": "",
+        "progress_percent": 0,
+        "question": "Analyze",
+        "question_custom": null,
+        "queued_at": null,
+        "report_name": null,
+        "stage": "",
+        "status": "failed",
+        "total_chunks": 0,
+        "updated_at": "2026-01-01T00:00:00+00:00"
+      }
+    ]
+  },
+  "increases": {
+    "merge_tokens": 1456
+  },
+  "metrics": {
+    "finished": {
+      "next_before": null,
+      "runs": [
+        {
+          "duration_ms": 0.0,
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 3,
+          "job_id": "00000000000000000000000000000064",
+          "provenance": {},
+          "queue_ms": null,
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed"
+        },
+        {
+          "duration_ms": 0.0,
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 2,
+          "job_id": "00000000000000000000000000000064",
+          "provenance": {},
+          "queue_ms": null,
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed"
+        },
+        {
+          "duration_ms": 0.0,
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 1,
+          "job_id": "00000000000000000000000000000064",
+          "provenance": {},
+          "queue_ms": null,
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed"
+        }
+      ],
+      "steps": [
+        {
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 3,
+          "job_id": "00000000000000000000000000000064",
+          "metrics": {
+            "duration_ms": 0.0,
+            "duration_source": "application",
+            "error_code": "stream_error"
+          },
+          "run_id": 3,
+          "stage": "section",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed",
+          "step_key": "analysis"
+        },
+        {
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 2,
+          "job_id": "00000000000000000000000000000064",
+          "metrics": {
+            "duration_ms": 0.0,
+            "duration_source": "application",
+            "error_code": "stream_error"
+          },
+          "run_id": 2,
+          "stage": "section",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed",
+          "step_key": "analysis"
+        },
+        {
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 1,
+          "job_id": "00000000000000000000000000000064",
+          "metrics": {
+            "duration_ms": 0.0,
+            "duration_source": "application",
+            "error_code": "stream_error"
+          },
+          "run_id": 1,
+          "stage": "section",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed",
+          "step_key": "analysis"
+        }
+      ],
+      "summary": {
+        "failed_steps": 3,
+        "reused_steps": 0,
+        "steps": 3
+      }
+    },
+    "finishing": {
+      "next_before": null,
+      "runs": [
+        {
+          "duration_ms": null,
+          "finished_at": null,
+          "id": 3,
+          "job_id": "00000000000000000000000000000064",
+          "provenance": {},
+          "queue_ms": null,
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "running"
+        },
+        {
+          "duration_ms": 0.0,
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 2,
+          "job_id": "00000000000000000000000000000064",
+          "provenance": {},
+          "queue_ms": null,
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed"
+        },
+        {
+          "duration_ms": 0.0,
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 1,
+          "job_id": "00000000000000000000000000000064",
+          "provenance": {},
+          "queue_ms": null,
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed"
+        }
+      ],
+      "steps": [
+        {
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 3,
+          "job_id": "00000000000000000000000000000064",
+          "metrics": {
+            "duration_ms": 0.0,
+            "duration_source": "application",
+            "error_code": "stream_error"
+          },
+          "run_id": 3,
+          "stage": "section",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed",
+          "step_key": "analysis"
+        },
+        {
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 2,
+          "job_id": "00000000000000000000000000000064",
+          "metrics": {
+            "duration_ms": 0.0,
+            "duration_source": "application",
+            "error_code": "stream_error"
+          },
+          "run_id": 2,
+          "stage": "section",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed",
+          "step_key": "analysis"
+        },
+        {
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 1,
+          "job_id": "00000000000000000000000000000064",
+          "metrics": {
+            "duration_ms": 0.0,
+            "duration_source": "application",
+            "error_code": "stream_error"
+          },
+          "run_id": 1,
+          "stage": "section",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed",
+          "step_key": "analysis"
+        }
+      ],
+      "summary": {
+        "failed_steps": 3,
+        "reused_steps": 0,
+        "steps": 3
+      }
+    },
+    "first": {
+      "next_before": null,
+      "runs": [
+        {
+          "duration_ms": 0.0,
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 1,
+          "job_id": "00000000000000000000000000000064",
+          "provenance": {},
+          "queue_ms": null,
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed"
+        }
+      ],
+      "steps": [
+        {
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 1,
+          "job_id": "00000000000000000000000000000064",
+          "metrics": {
+            "duration_ms": 0.0,
+            "duration_source": "application",
+            "error_code": "stream_error"
+          },
+          "run_id": 1,
+          "stage": "section",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed",
+          "step_key": "analysis"
+        }
+      ],
+      "summary": {
+        "failed_steps": 1,
+        "reused_steps": 0,
+        "steps": 1
+      }
+    },
+    "legacy": {
+      "next_before": null,
+      "runs": [],
+      "steps": [],
+      "summary": {
+        "failed_steps": null,
+        "reused_steps": null,
+        "steps": 0
+      }
+    },
+    "second": {
+      "next_before": null,
+      "runs": [
+        {
+          "duration_ms": 0.0,
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 2,
+          "job_id": "00000000000000000000000000000064",
+          "provenance": {},
+          "queue_ms": null,
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed"
+        },
+        {
+          "duration_ms": 0.0,
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 1,
+          "job_id": "00000000000000000000000000000064",
+          "provenance": {},
+          "queue_ms": null,
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed"
+        }
+      ],
+      "steps": [
+        {
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 2,
+          "job_id": "00000000000000000000000000000064",
+          "metrics": {
+            "duration_ms": 0.0,
+            "duration_source": "application",
+            "error_code": "stream_error"
+          },
+          "run_id": 2,
+          "stage": "section",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed",
+          "step_key": "analysis"
+        },
+        {
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 1,
+          "job_id": "00000000000000000000000000000064",
+          "metrics": {
+            "duration_ms": 0.0,
+            "duration_source": "application",
+            "error_code": "stream_error"
+          },
+          "run_id": 1,
+          "stage": "section",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed",
+          "step_key": "analysis"
+        }
+      ],
+      "summary": {
+        "failed_steps": 2,
+        "reused_steps": 0,
+        "steps": 2
+      }
+    }
+  },
+  "resume": {
+    "configuration": {
+      "analysis_tokens": 1000,
+      "chunk_tokens": 3000,
+      "concurrency": 1,
+      "context_tokens": 16384,
+      "customized": false,
+      "detail_level": "standard",
+      "final_tokens": 1800,
+      "fingerprint": "db2b608b30de717283402c135135dab2a7ab00d374b9077777e66559a58fb076",
+      "max_calls": 500,
+      "merge_tokens": 1456,
+      "min_p": null,
+      "profile": "legacy",
+      "profile_version": 2,
+      "report_language": "auto",
+      "schema_version": 1,
+      "step_timeout_seconds": 21600,
+      "temperature": 0.2,
+      "thinking_final": "inherit",
+      "thinking_merge": "inherit",
+      "thinking_section": "inherit",
+      "top_k": null,
+      "top_p": null,
+      "warnings": [
+        "engine_context_unknown"
+      ]
+    },
+    "status": "queued",
+    "validation_warnings": [
+      "engine_context_unknown"
+    ]
+  },
+  "retry": {
+    "status": "queued",
+    "warnings": []
+  }
+}

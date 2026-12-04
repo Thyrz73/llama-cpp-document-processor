@@ -596,6 +596,176 @@ describe("Browser interface", { concurrency: false }, () => {
       return opened.output;
     }
 
+    describe("Flask history contract", () => {
+      // test_history_attempts.py verifies each fixture against the real routes.
+      const fixture = JSON.parse(
+        readFileSync(
+          new URL("./fixtures/history_attempts.json", import.meta.url),
+          "utf8",
+        ),
+      );
+      const [study, legacy] = fixture.first.jobs;
+      const history = (name) => ({
+        jobs: [{ ...study, ...fixture.changes[name] }, legacy],
+        has_active_jobs: name.startsWith("queued_"),
+      });
+      const wide = (name) => ({
+        ...history(name),
+        jobs: [
+          ...history(name).jobs,
+          ...Array.from({ length: 98 }, (_, index) => ({
+            ...legacy,
+            id: (98 - index).toString(16).padStart(32, "0"),
+          })),
+        ],
+      });
+      const getMetrics = (browser) =>
+        browser.requests.filter((r) => r.url.endsWith("/metrics")).length;
+      async function fromHistory(data) {
+        const browser = createBrowser();
+        await browser.respond(0, data);
+        return browser;
+      }
+      async function observe(browser, data) {
+        const index = browser.requests.length;
+        const pending = browser.api.refresh();
+        assert.equal(browser.api.refresh(), pending);
+        assert.equal(browser.requests.length, index + 1);
+        assert.equal(browser.requests[index].url, "/api/jobs");
+        await browser.respond(index, data);
+        await pending;
+      }
+      function editResume(browser) {
+        card(browser, study.id)
+          .querySelector("[data-resume-job]")
+          .handlers.click[0]();
+        browser.elements.resume_merge_tokens.value = String(
+          fixture.increases.merge_tokens,
+        );
+      }
+      function assertStaleResume(browser) {
+        assert.equal(browser.elements.resumeStale.hidden, false);
+        assert.equal(browser.elements.resumeAdjusted.disabled, true);
+        assert.equal(browser.elements.resumeRetry.disabled, true);
+        assert.equal(
+          browser.elements.resume_merge_tokens.value,
+          String(fixture.increases.merge_tokens),
+        );
+      }
+
+      test("returning to a tab observes a different failed attempt with identical timestamps", async () => {
+        const browser = await fromHistory(fixture.first);
+        const old = open(browser, study.id);
+        await browser.respond(old.index, fixture.metrics.first);
+        await old.pending;
+        assert.match(text(old.output), /Attempt 1: Failed/);
+        editResume(browser);
+        await browser.visible(false);
+        const index = browser.requests.length;
+        await browser.visible(true);
+        assert.equal(browser.requests[index].url, "/api/jobs");
+        await browser.respond(index, history("second"));
+        assertStaleResume(browser);
+        assert.equal(panel(browser, study.id), null);
+        assert.equal(old.output.isConnected, false);
+        assert.equal(browser.requests.length, index + 1);
+        await browser.api.submitResume(true);
+        assert.equal(browser.requests.length, index + 1);
+
+        const latest = open(browser, study.id);
+        await browser.respond(latest.index, fixture.metrics.second);
+        await latest.pending;
+        assert.match(text(latest.output), /Attempt 2: Failed/);
+        assert.equal(getMetrics(browser), 2);
+      });
+
+      test("attempt completion alone invalidates a pending metrics response and Resume", async () => {
+        const browser = await fromHistory(history("finishing"));
+        editResume(browser);
+        const old = open(browser, study.id);
+        await observe(browser, history("finishing"));
+        assert.equal(panel(browser, study.id), old.output);
+        assert.equal(browser.elements.resumeStale.hidden, true);
+
+        await observe(browser, history("finished"));
+        assertStaleResume(browser);
+        assert.equal(panel(browser, study.id), null);
+        const latest = open(browser, study.id);
+        await button(browser, study.id).handlers.click[0]();
+        await button(browser, study.id).handlers.click[0]();
+        assert.equal(getMetrics(browser), 2);
+        await browser.respond(old.index, fixture.metrics.finishing);
+        await old.pending;
+        assert.equal(old.output.textContent, "Loading…");
+        assert.equal(panel(browser, study.id), latest.output);
+        assert.equal(latest.output.textContent, "Loading…");
+
+        await browser.respond(latest.index, fixture.metrics.finished);
+        await latest.pending;
+        assert.match(text(latest.output), /Attempt 3: Failed/);
+        assert.doesNotMatch(text(latest.output), /Attempt 3: Running/);
+      });
+
+      for (const endpoint of ["retry", "resume"]) {
+        test(`an acknowledged ${endpoint} invalidates metrics before the history GET returns`, async () => {
+          const adjusted = endpoint === "resume";
+          const initial = adjusted ? "second" : "first";
+          const browser = await fromHistory(history(initial));
+          const old = open(browser, study.id);
+          editResume(browser);
+          const index = browser.requests.length;
+          const pending = browser.api.submitResume(adjusted);
+          assert.equal(
+            browser.requests[index].url,
+            `/api/jobs/${study.id}/${endpoint}`,
+          );
+          await browser.respond(index, fixture[endpoint]);
+          assert.equal(panel(browser, study.id), null);
+          assert.equal(browser.requests[index + 1].url, "/api/jobs");
+          await browser.respond(old.index, fixture.metrics[initial]);
+          await old.pending;
+          assert.equal(old.output.textContent, "Loading…");
+          await browser.respond(index + 1, history("queued_" + endpoint));
+          await pending;
+          assert.equal(browser.elements.resumeDialog.open, false);
+          assert.equal(browser.requests.length, index + 2);
+          assert.equal(getMetrics(browser), 1);
+        });
+      }
+
+      test("one changed attempt among 100 cards preserves loaded and pending legacy metrics", async () => {
+        const browser = await fromHistory(wide("first"));
+        const before = wide("first").jobs.map(({ id }) => card(browser, id));
+        const loaded = open(browser, legacy.id);
+        await browser.respond(loaded.index, fixture.metrics.legacy);
+        await loaded.pending;
+        const pendingId = before[2].dataset.jobId;
+        const pending = open(browser, pendingId);
+        const create = browser.document.createElement;
+        let articles = 0;
+        browser.document.createElement = (tag) => {
+          if (tag === "article") articles++;
+          return create(tag);
+        };
+        await observe(browser, wide("second"));
+        assert.equal(articles, 1);
+        assert.notEqual(card(browser, study.id), before[0]);
+        for (const item of before.slice(1))
+          assert.equal(card(browser, item.dataset.jobId), item);
+        assert.equal(panel(browser, legacy.id), loaded.output);
+        assert.equal(panel(browser, pendingId), pending.output);
+        assert.equal(pending.output.textContent, "Loading…");
+        await browser.respond(pending.index, fixture.metrics.legacy);
+        await pending.pending;
+        for (const id of [legacy.id, pendingId]) {
+          assert.match(panel(browser, id).textContent, /No measurements/);
+          await button(browser, id).handlers.click[0]();
+          await button(browser, id).handlers.click[0]();
+        }
+        assert.equal(getMetrics(browser), 2);
+      });
+    });
+
     test("loaded and hidden panels survive unrelated progress without refetching or replacing content", async () => {
       const browser = await ready();
       const output = await loaded(browser);

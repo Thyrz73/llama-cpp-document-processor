@@ -59,6 +59,8 @@ const version = (job) =>
   JSON.stringify([
     job.status,
     job.queued_at,
+    job.latest_attempt_id,
+    job.latest_attempt_status,
     job.configuration,
     job.phase_args?.failed_phase,
   ]);

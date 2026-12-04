@@ -25,6 +25,11 @@ import {
 // reloads the wait doubles, up to 30 seconds.
 const POLL_MS = 6000;
 const MAX_POLL_MS = 30000;
+const ATTEMPT_STATUSES = new Set([
+  "running",
+  ...TERMINAL_STATUSES,
+  "interrupted",
+]);
 const GROUPS = [
   ["active", "Active analyses", "No analyses in progress."],
   ["history", "Analysis history", "No analysis history yet."],
@@ -307,7 +312,12 @@ function validHistoryJob(job) {
     (job.report_available != null &&
       typeof job.report_available !== "boolean") ||
     (job.cancel_requested != null &&
-      ![true, false, 0, 1].includes(job.cancel_requested))
+      ![true, false, 0, 1].includes(job.cancel_requested)) ||
+    (job.latest_attempt_id != null &&
+      (!Number.isSafeInteger(job.latest_attempt_id) ||
+        job.latest_attempt_id < 1)) ||
+    (job.latest_attempt_status != null &&
+      !ATTEMPT_STATUSES.has(job.latest_attempt_status))
   )
     return false;
   if (job.configuration != null) {
