@@ -778,23 +778,147 @@ class PipelineResumeTests(unittest.TestCase):
         self.assertEqual(len(self.models), 1)
 
     def test_preview_checkpoint_failure_keeps_the_primary_generation_error(self):
-        self.create()
-        primary = Cancelled()
         checkpoint = pipeline.JobRun._write_preview
+        for enabled, fault, error_type in (
+            (True, "write", ValueError),
+            (True, "write", OSError),
+            (True, "payload", ValueError),
+            (False, "write", OSError),
+        ):
+            self.settings = replace(self.settings, live_output_enabled=enabled)
+            self.bind_application()
+            for primary, job_status, attempt_status, job_error, step_error in (
+                (Cancelled(), "cancelled", "cancelled", "cancelled", "cancelled"),
+                (WorkerStopping(), "running", "interrupted", "", None),
+                (
+                    ModelError("stream_error", "Stream failed."),
+                    "failed",
+                    "failed",
+                    "stream_error",
+                    "stream_error",
+                ),
+                (
+                    RuntimeError("PRIVATE_PRIMARY_ERROR"),
+                    "failed",
+                    "failed",
+                    "analysis_failed",
+                    "step_failed",
+                ),
+            ):
+                with self.subTest(
+                    enabled=enabled,
+                    fault=fault,
+                    secondary=error_type.__name__,
+                    primary=type(primary).__name__,
+                ):
+                    self.create()
+                    secondary = error_type("PRIVATE_CHECKPOINT_FAILURE")
+                    secondary.code = "PRIVATE_SECONDARY_CODE"
+                    faults = []
 
-        def fail_checkpoint(run, phase, **fields):
+                    def fail_checkpoint(
+                        run,
+                        phase,
+                        *,
+                        fault=fault,
+                        secondary=secondary,
+                        faults=faults,
+                        **fields,
+                    ):
+                        if "started_at" not in fields:
+                            return checkpoint(run, phase, **fields)
+                        if not fields["active"]:
+                            faults.append("write")
+                            raise secondary
+                        checkpoint(run, phase, **fields)
+                        if fault == "payload":
+
+                            class InvalidPreview(dict):
+                                def __getitem__(self, key):
+                                    faults.append("payload")
+                                    raise secondary
+
+                            run.preview_payload = InvalidPreview(run.preview_payload)
+
+                    with (
+                        patch.object(
+                            ResumeStreamModel, "complete", side_effect=primary
+                        ) as complete,
+                        patch.object(
+                            pipeline.JobRun, "_write_preview", new=fail_checkpoint
+                        ),
+                        patch.object(
+                            Session, "close", autospec=True, side_effect=Session.close
+                        ) as close,
+                        self.assertLogs(log, level="INFO") as logs,
+                    ):
+                        self.assertIs(self.execute_observing_error(), primary)
+                    self.assertEqual(faults, [fault] if enabled else [])
+                    self.assertEqual(
+                        callable(complete.call_args.kwargs["on_update"]), enabled
+                    )
+                    close.assert_called_once_with(self.models[-1].session)
+                    self.assertNotIn(self.job_id, self.services.worker._signals)
+                    self.assertIsNone(self.store.previews.get(self.job_id))
+                    self.assertEqual(
+                        (
+                            self.store.job_dir(self.job_id) / "live_preview.json"
+                        ).exists(),
+                        enabled,
+                    )
+                    job = self.store.get_job(self.job_id)
+                    self.assertEqual(
+                        (job["status"], job["error_code"]), (job_status, job_error)
+                    )
+                    attempt, steps = self.steps()
+                    step = steps["analysis_0000.md"]
+                    self.assertEqual(
+                        (attempt["status"], step["status"]),
+                        (attempt_status, attempt_status),
+                    )
+                    self.assertIsNotNone(attempt["finished_at"])
+                    self.assertIsNotNone(step["finished_at"])
+                    self.assertEqual(step["metrics"].get("error_code"), step_error)
+                    if attempt_status == "interrupted":
+                        self.assertEqual(
+                            step["metrics"]["stop_category"], "interrupted"
+                        )
+                    output = "\n".join(logs.output)
+                    self.assertNotIn("PRIVATE_", output)
+                    if enabled:
+                        self.assertIn("preview_checkpoint_failed", output)
+                        self.assertIn(f'error_type="{error_type.__name__}"', output)
+                    else:
+                        self.assertNotIn("preview_checkpoint_failed", output)
+
+    def test_successful_generation_preview_failure_propagates(self):
+        self.create()
+        primary = ValueError("PRIVATE_SUCCESSFUL_PREVIEW_FAILURE")
+        checkpoint = pipeline.JobRun._write_preview
+        terminal_writes = []
+
+        def fail_completed_preview(run, phase, **fields):
             if fields.get("active") is False and "started_at" in fields:
-                raise ValueError("PRIVATE_CHECKPOINT_FAILURE")
+                terminal_writes.append(phase)
+                if len(terminal_writes) == 1:
+                    raise primary
             checkpoint(run, phase, **fields)
 
         with (
-            patch.object(ResumeStreamModel, "complete", side_effect=primary),
-            patch.object(pipeline.JobRun, "_write_preview", new=fail_checkpoint),
+            patch.object(pipeline.JobRun, "_write_preview", new=fail_completed_preview),
+            patch.object(
+                Session, "close", autospec=True, side_effect=Session.close
+            ) as close,
             self.assertLogs(log, level="ERROR") as logs,
         ):
             self.assertIs(self.execute_observing_error(), primary)
-        self.assertIn("preview_checkpoint_failed", "\n".join(logs.output))
-        self.assertEqual(self.store.get_job(self.job_id)["status"], "cancelled")
+        close.assert_called_once_with(self.models[-1].session)
+        self.assertEqual(terminal_writes, ["section", "section"])
+        self.assertNotIn("PRIVATE_SUCCESSFUL_PREVIEW_FAILURE", "\n".join(logs.output))
+        self.assertEqual(self.store.get_job(self.job_id)["status"], "failed")
+        attempt, steps = self.steps()
+        self.assertEqual(attempt["status"], "failed")
+        self.assertEqual(steps["analysis_0000.md"]["status"], "failed")
 
     def test_prepublication_cleanup_failures_are_independent_and_reach_the_worker(self):
         provenance_error = OSError("PRIVATE_PROVENANCE_ERROR")

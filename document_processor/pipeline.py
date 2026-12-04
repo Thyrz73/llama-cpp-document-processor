@@ -33,7 +33,7 @@ from .errors import Cancelled, ProcessingError, WorkerStopping
 from .files import archive_report, atomic_json, atomic_text, file_hash
 from .jobs import PREVIEW_FILE, SOURCE_FILE, JobStore, now
 from .model_client import ModelClient
-from .observability import event, failure, log
+from .observability import event, log
 from .previews import CHECKPOINT_SECONDS
 from .report_text import REPORT_FILE
 from .reports import report_filename
@@ -854,19 +854,19 @@ class JobRun:
             # The stream need not emit a final callback on failure, cancellation or shutdown.
             # Flush the last useful bounded text, retaining the original processing error.
             if self.runtime.live_output and self.preview_payload is not None:
-                fields = {
-                    key: self.preview_payload[key]
-                    for key in (
-                        "content",
-                        "reasoning",
-                        "content_chars",
-                        "reasoning_chars",
-                        "started_at",
-                        "elapsed_seconds",
-                    )
-                    if key in self.preview_payload
-                }
                 try:
+                    fields = {
+                        key: self.preview_payload[key]
+                        for key in (
+                            "content",
+                            "reasoning",
+                            "content_chars",
+                            "reasoning_chars",
+                            "started_at",
+                            "elapsed_seconds",
+                        )
+                        if key in self.preview_payload
+                    }
                     self._write_preview(
                         stage,
                         force=True,
@@ -874,8 +874,13 @@ class JobRun:
                         active=False,
                         metrics=dict(model.current_metrics),
                     )
-                except Exception as exc:
-                    failure("preview_checkpoint_failed", exc, job_id=self.job_id)
+                except BaseException as exc:
+                    event(
+                        "preview_checkpoint_failed",
+                        logging.ERROR,
+                        job_id=self.job_id,
+                        error_type=type(exc).__name__,
+                    )
             raise
         # Public metrics contain counts only; detailed source values stay local.
         source_pages = tuple(sorted(set(source_pages)))
