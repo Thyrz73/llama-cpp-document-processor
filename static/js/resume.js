@@ -10,6 +10,9 @@ const BUDGETS = {
   merge_tokens: "Merge output tokens",
   final_tokens: "Final output tokens",
 };
+// Output budget limits from document_processor.config.INTEGER_LIMITS.
+const MIN_OUTPUT_TOKENS = 64;
+const MAX_OUTPUT_TOKENS = 65536;
 const PHASES = new Set([
   "preparing",
   "extraction",
@@ -143,6 +146,23 @@ export function syncResumeDialog() {
     if (!current || version(current) !== intent.version) intent.stale = true;
   }
   renderResumeDialog();
+}
+
+export function acknowledgesResumeBudgets(config, saved, requested) {
+  // The server applies absolute overrides to its current revision. An omitted
+  // budget can include an intervening increase that the dialog never saw.
+  return (
+    Object.keys(BUDGETS).every((name) => {
+      const value = config[name];
+      return (
+        Number.isSafeInteger(value) &&
+        value >= MIN_OUTPUT_TOKENS &&
+        value <= MAX_OUTPUT_TOKENS &&
+        value >= saved?.[name]
+      );
+    }) &&
+    Object.entries(requested).every(([name, value]) => config[name] === value)
+  );
 }
 
 export function renderResumeDialog() {

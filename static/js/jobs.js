@@ -12,6 +12,7 @@ import {
   closeResumeDialog,
   syncResumeDialog,
   modifiedBudgets,
+  acknowledgesResumeBudgets,
 } from "./resume.js";
 import {
   closeDeleteDialog,
@@ -281,6 +282,17 @@ const objectPayload = (value) =>
 const stringArray = (value) =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
 
+// Public controls are scalars plus warning codes.
+const validPublicConfig = (config) =>
+  objectPayload(config) &&
+  Object.entries(config).every(([name, value]) =>
+    name === "warnings"
+      ? stringArray(value)
+      : value === null ||
+        ["string", "boolean"].includes(typeof value) ||
+        Number.isFinite(value),
+  );
+
 function validHistoryJob(job) {
   if (
     !objectPayload(job) ||
@@ -320,20 +332,8 @@ function validHistoryJob(job) {
       !ATTEMPT_STATUSES.has(job.latest_attempt_status))
   )
     return false;
-  if (job.configuration != null) {
-    if (!objectPayload(job.configuration)) return false;
-    // Public controls are scalars plus warning codes, never private snapshots.
-    if (
-      !Object.entries(job.configuration).every(([name, value]) =>
-        name === "warnings"
-          ? stringArray(value)
-          : value === null ||
-            ["string", "boolean"].includes(typeof value) ||
-            Number.isFinite(value),
-      )
-    )
-      return false;
-  }
+  if (job.configuration != null && !validPublicConfig(job.configuration))
+    return false;
   if (job.phase_args != null) {
     if (!objectPayload(job.phase_args)) return false;
     const failureCode = job.phase_args.failed_phase?.code;
@@ -366,7 +366,7 @@ function validHistoryResponse(data) {
 }
 
 // Match the existing retry/resume contracts; neither endpoint returns a job ID.
-function validRestartResponse(data, budgets) {
+function validRestartResponse(data, budgets, saved) {
   if (
     !objectPayload(data) ||
     data.status !== "queued" ||
@@ -377,13 +377,12 @@ function validRestartResponse(data, budgets) {
   if (!budgets) return stringArray(data.warnings);
   const config = data.configuration;
   return (
-    objectPayload(config) &&
+    validPublicConfig(config) &&
     typeof config.fingerprint === "string" &&
-    config.fingerprint.trim().length > 0 &&
-    ["analysis_tokens", "merge_tokens", "final_tokens"].every(
-      (name) => Number.isSafeInteger(config[name]) && config[name] > 0,
-    ) &&
-    Object.entries(budgets).every(([name, value]) => config[name] === value) &&
+    /^[0-9a-f]{64}$/.test(config.fingerprint) &&
+    // The dialog always requests an increase over its captured snapshot.
+    config.fingerprint !== saved?.fingerprint &&
+    acknowledgesResumeBudgets(config, saved, budgets) &&
     stringArray(data.validation_warnings)
   );
 }
@@ -423,7 +422,10 @@ async function restartJob(id, budgets) {
       } else showJobsNotice({ error: errorText(d, "Retry failed") });
       return;
     }
-    if (r.status !== 200 || !validRestartResponse(d, budgets))
+    if (
+      r.status !== 200 ||
+      !validRestartResponse(d, budgets, intent?.job.configuration)
+    )
       throw new ApiError("error.invalid_response", {
         status: r.status,
         data: d,

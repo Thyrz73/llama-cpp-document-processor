@@ -381,6 +381,43 @@ class ResumeApiTests(unittest.TestCase):
             {**original, **increases, "merge_tokens": increases["merge_tokens"] + 64},
         )
 
+    def test_resume_acknowledges_absolute_values_against_an_intervening_revision(self):
+        other_tab = self.application.test_client()
+        for requested_increase in (128, 256):
+            with self.subTest(requested_increase=requested_increase):
+                identifier = self.create()
+                saved = self.client.get(f"/api/jobs/{identifier}").json["configuration"]
+                revised = other_tab.post(
+                    f"/api/jobs/{identifier}/resume",
+                    json={
+                        "analysis_tokens": saved["analysis_tokens"] + 128,
+                        "merge_tokens": saved["merge_tokens"] + 128,
+                    },
+                )
+                self.assertEqual(revised.status_code, 200, revised.json)
+                self.store.update_job(identifier, status="failed")
+
+                requested = saved["merge_tokens"] + requested_increase
+                response = self.post(identifier, json={"merge_tokens": requested})
+                self.assertEqual(response.status_code, 200, response.json)
+                acknowledged = response.json["configuration"]
+                intervening = revised.json["configuration"]
+                self.assertEqual(acknowledged["merge_tokens"], requested)
+                self.assertEqual(
+                    acknowledged["analysis_tokens"], intervening["analysis_tokens"]
+                )
+                self.assertGreater(
+                    acknowledged["analysis_tokens"], saved["analysis_tokens"]
+                )
+                self.assertEqual(acknowledged["final_tokens"], saved["final_tokens"])
+                self.assertNotEqual(acknowledged["fingerprint"], saved["fingerprint"])
+                if requested_increase == 128:
+                    self.assertEqual(acknowledged, intervening)
+                else:
+                    self.assertNotEqual(
+                        acknowledged["fingerprint"], intervening["fingerprint"]
+                    )
+
     def test_malformed_non_object_non_json_and_oversized_bodies_are_rejected(self):
         identifier = self.create()
         for data, content_type in (

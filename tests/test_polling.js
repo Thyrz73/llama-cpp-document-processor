@@ -949,7 +949,7 @@ describe("Browser interface", { concurrency: false }, () => {
         status: "queued",
         queued_at: "queue-2",
         configuration: adjusted
-          ? { ...config, merge_tokens: 2048, fingerprint: "revised" }
+          ? { ...config, merge_tokens: 2048, fingerprint: "b".repeat(64) }
           : config,
       };
 
@@ -3704,7 +3704,7 @@ describe("Browser interface", { concurrency: false }, () => {
   describe("Configurable analysis resume", () => {
     const id = "a".repeat(32);
     const config = {
-      fingerprint: "selected-revision",
+      fingerprint: "a".repeat(64),
       profile: "high",
       customized: true,
       chunk_tokens: 2048,
@@ -3726,7 +3726,7 @@ describe("Browser interface", { concurrency: false }, () => {
     });
     const resumed = (changes = {}) => ({
       status: "queued",
-      configuration: { ...config, ...changes },
+      configuration: { ...config, fingerprint: "b".repeat(64), ...changes },
       validation_warnings: [],
     });
     const trigger = (browser, jobId = id) =>
@@ -4100,9 +4100,32 @@ describe("Browser interface", { concurrency: false }, () => {
           ...success,
           configuration: { ...success.configuration, fingerprint: null },
         },
+        ...[
+          undefined,
+          config.fingerprint,
+          "g".repeat(64),
+          "B".repeat(64),
+          "b".repeat(63),
+          "b".repeat(65),
+        ].map((fingerprint) => ({
+          ...success,
+          configuration: { ...success.configuration, fingerprint },
+        })),
+        {
+          ...success,
+          configuration: { ...success.configuration, warnings: [false] },
+        },
         {
           ...success,
           configuration: { ...success.configuration, merge_tokens: 4096 },
+        },
+        {
+          ...success,
+          configuration: { ...success.configuration, merge_tokens: 4501 },
+        },
+        {
+          ...success,
+          configuration: { ...success.configuration, final_tokens: 5119 },
         },
         {
           ...success,
@@ -4128,6 +4151,11 @@ describe("Browser interface", { concurrency: false }, () => {
           const pending = browser.api.submitResume(true);
           const before = resumeRenders(browser);
           await browser.respond(1, data);
+          assert.equal(
+            browser.requests.length,
+            2,
+            "Reject before a success refresh",
+          );
           await pending;
           assertRestartFailure(browser, language, "error.invalid_response");
           assert.equal(resumeRenders(browser) - before, 1, "Resume cleanup");
@@ -4138,6 +4166,162 @@ describe("Browser interface", { concurrency: false }, () => {
           );
           escape(browser);
         }
+      }
+    });
+
+    test("an acknowledged analysis budget of 1 after requesting merge 2048 preserves the 1024 snapshot and observations", async () => {
+      const browser = createBrowser();
+      const saved = {
+        ...config,
+        analysis_tokens: 1024,
+        merge_tokens: 1024,
+        final_tokens: 1024,
+      };
+      await browser.respond(0, { jobs: [failed({ configuration: saved })] });
+      browser.api.toggleLive(id);
+      await browser.respond(1, {
+        content: "Prior attempt output",
+        active: false,
+      });
+      const live = state.liveContext;
+      const stats = () => browser.article().querySelector("[data-metrics-job]");
+      const loading = stats().handlers.click[0]();
+      await browser.respond(2, { runs: [], steps: [] });
+      await loading;
+      const metrics = browser.document.getElementById("metrics-" + id);
+      open(browser);
+      const input = browser.elements.resume_merge_tokens;
+      const intent = state.resumeIntent;
+      input.value = "2048";
+      const pending = browser.api.submitResume(true);
+      assert.deepEqual(JSON.parse(browser.requests[3].options.body), {
+        merge_tokens: 2048,
+      });
+      await browser.respond(
+        3,
+        resumed({
+          ...saved,
+          fingerprint: "b".repeat(64),
+          merge_tokens: 2048,
+          analysis_tokens: 1,
+        }),
+      );
+      assert.equal(browser.requests.length, 4);
+      await pending;
+      assert.ok(browser.elements.resumeDialog.open);
+      assert.equal(
+        browser.elements.resumeError.textContent,
+        translations.en["error.invalid_response"],
+      );
+      assert.equal(browser.elements.resumeAdjusted.disabled, false);
+      assert.equal(state.resumeIntent, intent);
+      assert.deepEqual(intent.job.configuration, saved);
+      assert.equal(state.jobs[0].configuration, saved);
+      assert.equal(input.value, "2048");
+      assert.equal(input.min, "1024");
+      assert.equal(state.liveContext, live);
+      assert.equal(
+        browser.document.getElementById("live-content").textContent,
+        "Prior attempt output",
+      );
+      assert.equal(browser.document.getElementById("metrics-" + id), metrics);
+      assert.equal(metrics.isConnected, true);
+      assert.equal(stats().attributes["aria-expanded"], "true");
+      assert.equal(browser.polls().length, 0);
+    });
+
+    test("resume acknowledgements require each output budget to be an integer from 64 to 65536", async () => {
+      const outputBudgets = ["analysis_tokens", "merge_tokens", "final_tokens"];
+      for (const name of outputBudgets) {
+        for (const value of [undefined, null, false, "64", 64.5, 63, 65537]) {
+          const browser = createBrowser();
+          const saved = {
+            ...config,
+            analysis_tokens: 64,
+            merge_tokens: 64,
+            final_tokens: 64,
+            context_tokens: 131072,
+          };
+          await browser.respond(0, {
+            jobs: [failed({ configuration: saved })],
+          });
+          open(browser);
+          // Leave the field under test unrequested to exercise its own validation.
+          const requested =
+            name === "merge_tokens" ? "final_tokens" : "merge_tokens";
+          browser.elements["resume_" + requested].value = "65";
+          const pending = browser.api.submitResume(true);
+          const data = resumed({
+            ...saved,
+            fingerprint: "b".repeat(64),
+            [requested]: 65,
+            [name]: value,
+          });
+          if (value === undefined) delete data.configuration[name];
+          await browser.respond(1, data);
+          assert.equal(browser.requests.length, 2, `${name} = ${value}`);
+          await pending;
+          assert.equal(
+            browser.elements.resumeError.textContent,
+            translations.en["error.invalid_response"],
+          );
+          assert.ok(browser.elements.resumeDialog.open);
+          assert.equal(browser.elements["resume_" + requested].value, "65");
+        }
+      }
+    });
+
+    test("resume accepts exact requested bounds and larger omitted budgets from an intervening revision", async () => {
+      for (const requested of [
+        "analysis_tokens",
+        "merge_tokens",
+        "final_tokens",
+      ]) {
+        const browser = createBrowser();
+        const saved = {
+          ...config,
+          analysis_tokens: 64,
+          merge_tokens: 64,
+          final_tokens: 64,
+          context_tokens: 131072,
+        };
+        await browser.respond(0, { jobs: [failed({ configuration: saved })] });
+        open(browser);
+        const omitted =
+          requested === "final_tokens" ? "analysis_tokens" : "final_tokens";
+        browser.elements["resume_" + requested].value = "65536";
+        const acknowledgement = resumed({
+          ...saved,
+          fingerprint: "b".repeat(64),
+          [requested]: 65536,
+          [omitted]: 128,
+        });
+        const pending = browser.api.submitResume(true);
+        assert.deepEqual(JSON.parse(browser.requests[1].options.body), {
+          [requested]: 65536,
+        });
+        await browser.respond(1, acknowledgement);
+        assert.equal(browser.requests[2]?.url, "/api/jobs");
+        assert.equal(
+          state.jobs[0].configuration,
+          saved,
+          "Acknowledge without replacing the saved observation",
+        );
+        await browser.respond(2, {
+          jobs: [
+            failed({
+              status: "queued",
+              configuration: acknowledgement.configuration,
+            }),
+          ],
+        });
+        await pending;
+        assert.equal(browser.elements.resumeDialog.open, false);
+        assert.equal(
+          state.jobs[0].configuration,
+          acknowledgement.configuration,
+        );
+        assert.equal(browser.requests.length, 3);
       }
     });
 
