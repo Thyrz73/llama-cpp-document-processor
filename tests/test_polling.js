@@ -936,6 +936,186 @@ describe("Browser interface", { concurrency: false }, () => {
       }
     });
 
+    test("null entries in either metrics collection produce a localized error", async () => {
+      for (const collection of ["runs", "steps"]) {
+        const browser = await ready();
+        const opened = open(browser);
+        const data = metricsData();
+        data[collection].push(null);
+        await browser.respond(opened.index, data);
+        await opened.pending;
+        assert.equal(
+          opened.output.textContent,
+          "Metrics unavailable",
+          collection,
+        );
+        assert.deepEqual(opened.output.children, []);
+      }
+    });
+
+    test("metrics rejects malformed consumed fields and accepts only known run and step statuses", async () => {
+      for (const [collection, field, invalid] of [
+        ["runs", "id", [undefined, null, 0, "1", 1.5]],
+        ["runs", "status", [undefined, "queued", "reused", []]],
+        ["runs", "duration_ms", [-1, "1000"]],
+        ["runs", "queue_ms", [false, {}]],
+        ["steps", "step_key", [undefined, "", 42]],
+        ["steps", "status", [undefined, "queued", "unknown"]],
+        ["steps", "metrics", [undefined, null, [], "measurements", false]],
+        ["metrics", "duration_ms", [-1, "500", []]],
+        ["metrics", "output_tokens", [-1, "12", {}]],
+        ["metrics", "finish_reason", [false, []]],
+        ["metrics", "error_code", [1, {}]],
+        ["response", "next_before", [0, "42", {}]],
+      ]) {
+        for (const value of invalid) {
+          const browser = await ready();
+          const opened = open(browser);
+          const data = metricsData();
+          const coordinates = {
+            runs: data.runs[0],
+            steps: data.steps[0],
+            metrics: data.steps[0].metrics,
+            response: data,
+          };
+          if (value === undefined) delete coordinates[collection][field];
+          else coordinates[collection][field] = value;
+          await browser.respond(opened.index, data);
+          await opened.pending;
+          assert.equal(
+            opened.output.textContent,
+            "Metrics unavailable",
+            `${collection}.${field} = ${JSON.stringify(value)}`,
+          );
+          assert.deepEqual(opened.output.children, []);
+        }
+      }
+    });
+
+    test("optional and nullable measurements and extra metric fields remain renderable", async () => {
+      const browser = await ready();
+      const opened = open(browser);
+      await browser.respond(opened.index, {
+        runs: [
+          { id: 2, status: "running" },
+          { id: 1, status: "interrupted", duration_ms: null, queue_ms: null },
+        ],
+        steps: [
+          { step_key: "waiting step", status: "running", metrics: {} },
+          {
+            step_key: "reused notes",
+            status: "reused",
+            metrics: {
+              output_tokens: 0,
+              duration_ms: 0,
+              quality_checks: {
+                warnings: ["source_scope"],
+                semantic_validation: false,
+              },
+            },
+          },
+          {
+            step_key: "historical interruption",
+            status: "interrupted",
+            metrics: {
+              duration_ms: null,
+              output_tokens: null,
+              finish_reason: null,
+              error_code: null,
+            },
+          },
+          {
+            step_key: "cancelled generation",
+            status: "cancelled",
+            metrics: {
+              output_tokens: 12.5,
+              duration_ms: 1250.5,
+              error_code: "cancelled",
+            },
+          },
+        ],
+        next_before: 42,
+      });
+      await opened.pending;
+      const content = text(opened.output);
+      assert.match(content, /Attempt 2: Running/);
+      assert.match(content, /Attempt 1: interrupted/);
+      assert.match(content, /In progress/);
+      assert.match(content, /Unknown/);
+      assert.match(content, /waiting step · running · — · Generated: — tokens/);
+      assert.match(
+        content,
+        /reused notes · reused · 0\.0s · Generated: 0 tokens/,
+      );
+      assert.match(
+        content,
+        /historical interruption · interrupted · — · Generated: — tokens/,
+      );
+      assert.match(
+        content,
+        /cancelled generation · cancelled · 1\.3s · Generated: 12\.5 tokens · cancelled/,
+      );
+      assert.match(content, /Showing the latest 200 steps/);
+    });
+
+    test("a hidden metrics error is retained and translates in both directions", async () => {
+      const browser = await ready();
+      const opened = open(browser);
+      await button(browser, a().id).handlers.click[0]();
+      await browser.respond(opened.index, { ...metricsData(), runs: [null] });
+      await opened.pending;
+      assert.equal(
+        opened.output.textContent,
+        translations.en["Metrics unavailable"],
+      );
+      assert.equal(opened.output.hidden, true);
+      await refresh(browser, [a(), { ...b(), progress_percent: 44 }]);
+      for (const language of ["fr", "en"]) {
+        browser.elements.uiLanguage.value = language;
+        browser.elements.uiLanguage.handlers.change[0]();
+        assert.equal(panel(browser, a().id), opened.output);
+        assert.equal(
+          opened.output.textContent,
+          translations[language]["Metrics unavailable"],
+        );
+        assert.equal(opened.output.hidden, true);
+        assert.equal(
+          button(browser, a().id).attributes["aria-expanded"],
+          "false",
+        );
+      }
+      await button(browser, a().id).handlers.click[0]();
+      assert.equal(opened.output.hidden, false);
+      assert.equal(button(browser, a().id).attributes["aria-expanded"], "true");
+      assert.equal(
+        browser.requests.filter((request) => request.url.endsWith("/metrics"))
+          .length,
+        1,
+      );
+    });
+
+    test("late malformed metrics cannot change an invalidated panel or its pending replacement", async () => {
+      const browser = await ready();
+      const old = open(browser);
+      await refresh(browser, [{ ...a(), latest_attempt_id: 2 }, b()]);
+      const replacement = open(browser);
+      await browser.respond(old.index, { runs: [null], steps: [null] });
+      await old.pending;
+      assert.equal(old.output.isConnected, false);
+      assert.equal(old.output.textContent, "Loading…");
+      assert.equal(panel(browser, a().id), replacement.output);
+      assert.equal(replacement.output.textContent, "Loading…");
+      assert.equal(button(browser, a().id).attributes["aria-expanded"], "true");
+      await browser.respond(replacement.index, metricsData("current attempt"));
+      await replacement.pending;
+      assert.match(text(replacement.output), /current attempt/);
+      assert.equal(
+        browser.requests.filter((request) => request.url.endsWith("/metrics"))
+          .length,
+        2,
+      );
+    });
+
     for (const adjusted of [false, true]) {
       const endpoint = adjusted ? "resume" : "retry";
       const config = {

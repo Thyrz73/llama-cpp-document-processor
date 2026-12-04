@@ -5,8 +5,62 @@ import { t, errorText, statusLabel } from "./i18n.js";
 import { ApiError, jsonFetch } from "./api.js";
 
 const CONTEXT = Symbol("metrics context");
+const RUN_STATUSES = new Set([
+  "running",
+  "done",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
+const STEP_STATUSES = new Set([...RUN_STATUSES, "reused"]);
 const seconds = (ms, fallback) =>
   ms == null ? fallback : (ms / 1000).toFixed(1);
+
+const isRecord = (value) =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const isId = (value) => Number.isSafeInteger(value) && value > 0;
+const optionalMeasurement = (value) =>
+  value == null || (Number.isFinite(value) && value >= 0);
+const optionalText = (value) => value == null || typeof value === "string";
+
+function validRun(run) {
+  return (
+    isRecord(run) &&
+    isId(run.id) &&
+    RUN_STATUSES.has(run.status) &&
+    optionalMeasurement(run.duration_ms) &&
+    optionalMeasurement(run.queue_ms)
+  );
+}
+
+function validStep(step) {
+  if (
+    !isRecord(step) ||
+    typeof step.step_key !== "string" ||
+    !step.step_key.trim() ||
+    !STEP_STATUSES.has(step.status) ||
+    !isRecord(step.metrics)
+  )
+    return false;
+  const metrics = step.metrics;
+  return (
+    optionalMeasurement(metrics.duration_ms) &&
+    optionalMeasurement(metrics.output_tokens) &&
+    optionalText(metrics.finish_reason) &&
+    optionalText(metrics.error_code)
+  );
+}
+
+function validMetrics(data) {
+  return (
+    isRecord(data) &&
+    Array.isArray(data.runs) &&
+    data.runs.every(validRun) &&
+    Array.isArray(data.steps) &&
+    data.steps.every(validStep) &&
+    (data.next_before == null || isId(data.next_before))
+  );
+}
 
 // Queue and job changes track requeues and step progress. Attempt identity and
 // status also change independently of the job row, even within one timestamp.
@@ -168,8 +222,7 @@ export async function showMetrics(id, item) {
       context.phase = "error";
       context.error = { data: data && typeof data === "object" ? data : {} };
     } else {
-      if (!data || !Array.isArray(data.runs) || !Array.isArray(data.steps))
-        throw new ApiError("Metrics unavailable");
+      if (!validMetrics(data)) throw new ApiError("Metrics unavailable");
       context.phase = "ready";
       context.data = data;
     }
