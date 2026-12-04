@@ -620,15 +620,10 @@ class ModelClient:
         deadline and cancellation even while the server stays silent. Only one
         stream runs at a time: the next one waits, cancellably, until the
         previous reader has exited, and its deadline starts after that wait.
-        Failed generations are not retried.
+        The caller owns the gate through startup, then the reader owns it until
+        exit. Failed generations are not retried.
         """
         self.check_cancelled()
-        while not _stream_gate.acquire(timeout=0.2):
-            self.check_cancelled()
-        events: queue.Queue[tuple[str, bytes | None]] = queue.Queue(maxsize=32)
-        stopped = threading.Event()
-        response_holder = []
-        deadline = time.monotonic() + self.config["step_timeout_seconds"]
 
         def emit(kind, value):
             """Queue an event for the consuming loop; give up once that loop has stopped."""
@@ -641,6 +636,11 @@ class ModelClient:
 
         def read():
             """Reader thread: send the request and queue each line received."""
+            with ownership_lock:
+                # start() may raise after launching the thread. Wait for the
+                # caller to confirm ownership before starting network I/O.
+                if not reader_owns_gate:
+                    return
             try:
                 with self.session.post(
                     self.base_url + "/v1/chat/completions",
@@ -672,16 +672,25 @@ class ModelClient:
             except Exception:
                 emit("error", None)
             finally:
-                _stream_gate.release()
+                gate.release()
 
-        reader = threading.Thread(target=read, name="llama-stream-reader", daemon=True)
+        gate = _stream_gate
+        acquired = reader_owns_gate = False
         try:
-            self.check_cancelled()
-            reader.start()
-        except BaseException:
-            _stream_gate.release()
-            raise
-        try:
+            while not (acquired := gate.acquire(timeout=0.2)):
+                self.check_cancelled()
+            events: queue.Queue[tuple[str, bytes | None]] = queue.Queue(maxsize=32)
+            stopped = threading.Event()
+            response_holder: list[requests.Response] = []
+            deadline = time.monotonic() + self.config["step_timeout_seconds"]
+            ownership_lock = threading.Lock()
+            reader = threading.Thread(
+                target=read, name="llama-stream-reader", daemon=True
+            )
+            with ownership_lock:
+                self.check_cancelled()
+                reader.start()
+                reader_owns_gate = True
             while True:
                 self.check_cancelled()
                 if time.monotonic() >= deadline:
@@ -702,15 +711,18 @@ class ModelClient:
                     )
                 yield value
         finally:
-            stopped.set()
-            if reader.is_alive() and response_holder:
-                close = getattr(response_holder[0], "close", None)
-                if close:
-                    # Some HTTP stacks block close() during a read: close from another thread.
-                    threading.Thread(
-                        target=close, name="llama-stream-close", daemon=True
-                    ).start()
-            reader.join(timeout=0.25)
+            if reader_owns_gate:
+                stopped.set()
+                if reader.is_alive() and response_holder:
+                    close = getattr(response_holder[0], "close", None)
+                    if close:
+                        # Some HTTP stacks block close() during a read: close from another thread.
+                        threading.Thread(
+                            target=close, name="llama-stream-close", daemon=True
+                        ).start()
+                reader.join(timeout=0.25)
+            elif acquired:
+                gate.release()
 
     def generate(
         self,

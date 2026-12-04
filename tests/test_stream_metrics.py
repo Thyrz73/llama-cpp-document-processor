@@ -90,6 +90,24 @@ class SplitterCountTests(unittest.TestCase):
                 )
 
 
+class RecordingGate:
+    """Record who releases the real serialization lock."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.releases = []
+
+    def acquire(self, **kwargs):
+        return self.lock.acquire(**kwargs)
+
+    def release(self):
+        self.releases.append(threading.current_thread())
+        self.lock.release()
+
+    def locked(self):
+        return self.lock.locked()
+
+
 class StreamTests(unittest.TestCase):
     def client(self, **overrides):
         """Build a client with explicit fake credentials and a fixed private prompt."""
@@ -480,9 +498,8 @@ class StreamTests(unittest.TestCase):
         for mode in ("deadline", "cancel"):
             with (
                 self.subTest(mode=mode),
-                patch.object(model_client, "_stream_gate", threading.Lock()),
+                patch.object(model_client, "_stream_gate", RecordingGate()) as gate,
             ):
-                gate = model_client._stream_gate
                 previous_started = threading.Event()
                 release_headers = threading.Event()
                 previous_closed = threading.Event()
@@ -559,6 +576,7 @@ class StreamTests(unittest.TestCase):
                         )
                         self.assertTrue(previous_started.is_set())
                         self.assertTrue(gate.locked())
+                        self.assertEqual(gate.releases, [])
                         thread.start()
                         self.assertTrue(following_started.wait(1))
                         self.assertFalse(
@@ -570,6 +588,11 @@ class StreamTests(unittest.TestCase):
                         self.assertTrue(following_finished.wait(2))
                         self.assertEqual(errors, [])
                         self.assertEqual(answers, ["Next answer"])
+                        self.assertEqual(
+                            [owner.name for owner in gate.releases],
+                            ["llama-stream-reader", "llama-stream-reader"],
+                        )
+                        self.assertIsNot(gate.releases[0], gate.releases[1])
                         previous_post.assert_called_once()
                         following_post.assert_called_once()
                         self.assertFalse(
@@ -643,45 +666,100 @@ class StreamTests(unittest.TestCase):
             )
 
     def test_cancellation_after_acquiring_gate_releases_it_without_starting_http(self):
-        gate = threading.Lock()
         cancel = threading.Event()
         client = self.client()
         client.cancel_check = cancel.is_set
 
-        class CancellingGate:
+        class CancellingGate(RecordingGate):
             def acquire(self, **kwargs):
-                acquired = gate.acquire(**kwargs)
-                cancel.set()
+                acquired = super().acquire(**kwargs)
+                if acquired:
+                    cancel.set()
                 return acquired
 
-            def release(self):
-                gate.release()
-
         with (
-            patch.object(model_client, "_stream_gate", CancellingGate()),
+            patch.object(model_client, "_stream_gate", CancellingGate()) as gate,
             patch.object(client.session, "post") as post,
         ):
             with self.assertRaises(Cancelled):
                 list(client.stream_lines({}))
             post.assert_not_called()
             self.assertFalse(gate.locked())
+            self.assertEqual(gate.releases, [threading.current_thread()])
 
-    def test_http_reader_start_failure_does_not_leave_gate_locked(self):
-        gate = threading.Lock()
+    def assert_stream_setup_failure_releases_gate(self, owner, member, error):
         client = self.client()
-        with (
-            patch.object(model_client, "_stream_gate", gate),
-            patch.object(
-                threading.Thread,
-                "start",
-                side_effect=RuntimeError("Cannot start test reader"),
-            ),
-            patch.object(client.session, "post") as post,
-        ):
-            with self.assertRaises(RuntimeError):
+        with patch.object(model_client, "_stream_gate", RecordingGate()) as gate:
+            with (
+                patch.object(owner, member, side_effect=error),
+                patch.object(client.session, "post") as post,
+                self.assertRaises(type(error)) as raised,
+            ):
                 list(client.stream_lines({}))
+            self.assertIs(raised.exception, error)
             post.assert_not_called()
             self.assertFalse(gate.locked())
+            self.assertEqual(gate.releases, [threading.current_thread()])
+            self.assertEqual(
+                self.complete(client, Stream([delta("Available", "stop")])), "Available"
+            )
+            self.assertFalse(gate.locked())
+            self.assertEqual(
+                [thread.name for thread in gate.releases],
+                [threading.current_thread().name, "llama-stream-reader"],
+            )
+
+    def test_http_reader_construction_failures_release_gate(self):
+        for owner, member, error in (
+            (model_client.queue, "Queue", MemoryError("Cannot allocate queue")),
+            (threading, "Event", RuntimeError("Cannot create event")),
+            (threading, "Thread", RuntimeError("Cannot create reader")),
+        ):
+            with self.subTest(member=member):
+                self.assert_stream_setup_failure_releases_gate(owner, member, error)
+
+    def test_http_reader_start_failure_does_not_leave_gate_locked(self):
+        self.assert_stream_setup_failure_releases_gate(
+            threading.Thread, "start", RuntimeError("Cannot start test reader")
+        )
+
+    def test_startup_error_after_thread_launch_leaves_http_unstarted(self):
+        client = self.client()
+        gate = RecordingGate()
+        entered = threading.Event()
+        threads = []
+        error = KeyboardInterrupt("Interrupted thread startup")
+        start, run = threading.Thread.start, threading.Thread.run
+
+        def observe_run(thread):
+            entered.set()
+            run(thread)
+
+        def failed_start(thread):
+            threads.append(thread)
+            start(thread)
+            self.assertTrue(entered.wait(2))
+            raise error
+
+        with (
+            patch.object(model_client, "_stream_gate", gate),
+            patch.object(client.session, "post", return_value=Stream([])) as post,
+        ):
+            try:
+                with (
+                    patch.object(threading.Thread, "run", observe_run),
+                    patch.object(threading.Thread, "start", failed_start),
+                    self.assertRaises(KeyboardInterrupt) as raised,
+                ):
+                    list(client.stream_lines({}))
+                self.assertIs(raised.exception, error)
+            finally:
+                for thread in threads:
+                    thread.join(timeout=2)
+                    self.assertFalse(thread.is_alive())
+            post.assert_not_called()
+            self.assertFalse(gate.locked())
+            self.assertEqual(gate.releases, [threading.current_thread()])
 
     def test_tokenization_cache_is_bounded_and_counts_hits(self):
         client = self.client()
