@@ -804,7 +804,9 @@ class JobStore:
         if invalid_field is not None:
             _log_invalid_publication(report, invalid_field)
 
-    def _pending_report(self, con, job_id, run_id):
+    @staticmethod
+    def _pending_report(con, job_id, run_id):
+        """Read an intent only while the job, attempt, step and revision still own it."""
         return con.execute(
             """SELECT p.*, j.cancel_requested
             FROM report_publications p
@@ -1216,7 +1218,8 @@ class JobStore:
         ).fetchone()
         return row["revision"] if row else 0
 
-    def _config_row(self, con, job_id, revision):
+    @staticmethod
+    def _config_row(con, job_id, revision):
         """Look up only this job's snapshot, with 0 reserved for the original."""
         if type(revision) is not int or revision < 0:
             raise ValueError("Invalid job configuration revision.")

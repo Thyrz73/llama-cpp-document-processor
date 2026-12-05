@@ -55,6 +55,18 @@ python scripts/check_jobs.py /path/to/data
 
 This reads original snapshots and every stored resume revision, checks selection/attempt references, and verifies source hashes and each configuration’s artifact manifest. Snapshot and artifact counts include all revisions. Jobs without snapshots are counted separately. Missing artifact directories are allowed before processing; an existing configuration directory with a missing or malformed manifest is an integrity error. Reads reject unsafe links and special files, bound manifest allocation, and stream artifact hashes. It prints counts, not document text; integrity failures produce a nonzero exit code. Use a stopped, checkpointed database or coherent backup: the inspector refuses a nonempty WAL rather than ignoring committed changes, and never creates SQLite WAL/SHM files or migrates data.
 
+The inspector also checks pending report publications against the owning job, attempt, saving step, and configuration revision. It verifies the source PDF against the snapshot and checks the report's file identity, size, digest, and terminal metadata. It reports these aggregate counts:
+
+| Counter | Meaning |
+| --- | --- |
+| `jobs_without_pending_publication` | Jobs with no publication record. In schemas 1–7 all jobs are in this count. |
+| `pending_publications_staged` | The recorded staging file matches, and the report destination is absent or a safe regular file. |
+| `pending_publications_published` | The current report file matches and the SQLite completion is still pending. Schema 8 can verify only this file location. |
+| `pending_publications_recoverable` | Verified staged or published records eligible to finish on startup. A verified intent with cancellation requested still counts as staged or published and is excluded here. |
+| `pending_publications_invalid` | Records with inconsistent ownership or metadata, an unverifiable source, or no safely verifiable report. Each adds an integrity error. Other checks can report additional errors for the same underlying damage. |
+
+Inspection ends after verification. Report installation and SQLite completion occur during processor recovery. A backup that copies a pending report onto a different inode or device can make the record unverifiable even with an identical digest.
+
 ## Prompts
 
 The shipped task templates now distinguish causal claims, hypotheses, forecast gaps and missing information. Section analysis checks citations against source markers; later stages preserve the evidence in the notes.

@@ -280,6 +280,15 @@ def _matches_report_file(
         raise
 
 
+def _report_destination_replaceable(job: int) -> bool:
+    """A staged report can replace an absent or ordinary single-link report."""
+    try:
+        previous = os.stat(REPORT_FILE, dir_fd=job, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    return stat.S_ISREG(previous.st_mode) and previous.st_nlink == 1
+
+
 def matches_report_publication(
     directory: Path,
     identity: str,
@@ -324,13 +333,8 @@ def matches_report_publication(
 
         # A previous regular report was archived before this intent. Refuse an
         # unexpected link or special file, even when the new staging file matches.
-        try:
-            previous = os.stat(REPORT_FILE, dir_fd=job, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            if not stat.S_ISREG(previous.st_mode) or previous.st_nlink != 1:
-                return False
+        if not _report_destination_replaceable(job):
+            return False
         install_staged_report(job, staging_name)
         return _matches_report_file(job, REPORT_FILE, identity, size, digest)
 

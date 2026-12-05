@@ -21,8 +21,17 @@ from document_processor.files import (
     _copy_digest,
     _directory,
     _file_state,
+    _matches_report_file,
     _regular_file,
+    _report_destination_replaceable,
+    source_file_state,
 )
+from document_processor.jobs import (
+    SOURCE_FILE,
+    JobStore,
+    report_publication_metadata_error,
+)
+from document_processor.report_text import REPORT_FILE
 
 
 def _inspect_manifest(job, config_hash, result):
@@ -67,15 +76,20 @@ def _inspect_manifest(job, config_hash, result):
                 result["integrity_errors"] += 1
 
 
+def _snapshot_config(snapshot):
+    config = json.loads(snapshot["snapshot"], object_pairs_hook=_unique_object)
+    if (
+        not isinstance(config, dict)
+        or not _is_hash(snapshot["fingerprint"])
+        or fingerprint(config) != snapshot["fingerprint"]
+    ):
+        raise ValueError("Invalid configuration.")
+    return config
+
+
 def _inspect_snapshot(job, snapshot, source_hash, result):
     try:
-        config = json.loads(snapshot["snapshot"], object_pairs_hook=_unique_object)
-        if (
-            not isinstance(config, dict)
-            or not _is_hash(snapshot["fingerprint"])
-            or fingerprint(config) != snapshot["fingerprint"]
-        ):
-            raise ValueError("Invalid configuration.")
+        config = _snapshot_config(snapshot)
         result["snapshots_valid"] += 1
         if config.get("source_hash") != source_hash:
             raise ValueError("Source mismatch.")
@@ -119,8 +133,81 @@ def _reference_errors(con, tables):
     return errors
 
 
+def _publication_files(directory, report, source_hash):
+    source = source_file_state(directory, SOURCE_FILE, digest=source_hash)
+    if source is None:
+        return None
+    metadata = (report["file_identity"], report["file_size"], report["sha256"])
+    # Version 8 could only recover the current report name.
+    staging_name = dict(report).get("staging_name")
+    with (
+        _directory(directory.parent) as jobs,
+        _directory(directory.name, jobs) as job,
+    ):
+        if _matches_report_file(job, REPORT_FILE, *metadata):
+            state = "published"
+        elif (
+            staging_name is not None
+            and _matches_report_file(job, staging_name, *metadata)
+            and _report_destination_replaceable(job)
+        ):
+            state = "staged"
+        else:
+            return None
+    return state if source_file_state(directory, SOURCE_FILE) == source else None
+
+
+def _publication_state(con, data, pending):
+    if report_publication_metadata_error(pending) is not None:
+        return None
+    job_id = pending["job_id"]
+    report = JobStore._pending_report(con, job_id, pending["run_id"])
+    if report is None:
+        return None
+    revision = report["revision"]
+    # Revision zero means both references are absent, even if a damaged pin
+    # points at a different job and is excluded by the ownership join.
+    if (
+        revision == 0
+        and con.execute(
+            "SELECT EXISTS(SELECT 1 FROM job_config_selections WHERE job_id=?) "
+            "OR EXISTS(SELECT 1 FROM job_run_config_revisions WHERE run_id=?)",
+            (job_id, report["run_id"]),
+        ).fetchone()[0]
+    ):
+        return None
+    snapshot = JobStore._config_row(con, job_id, revision)
+    if snapshot is None or snapshot["fingerprint"] != report["config_fingerprint"]:
+        return None
+    source_hash = _snapshot_config(snapshot).get("source_hash")
+    if not _is_hash(source_hash):
+        return None
+    state = _publication_files(data / "jobs" / job_id, report, source_hash)
+    return (state, not report["cancel_requested"]) if state is not None else None
+
+
+def _inspect_publications(con, data, result):
+    result["jobs_without_pending_publication"] = con.execute(
+        "SELECT COUNT(*) FROM jobs j WHERE NOT EXISTS "
+        "(SELECT 1 FROM report_publications p WHERE p.job_id=j.id)"
+    ).fetchone()[0]
+    # Include damaged or orphaned records that the ownership query would exclude.
+    for pending in con.execute("SELECT * FROM report_publications"):
+        try:
+            outcome = _publication_state(con, data, pending)
+        except (OSError, ValueError, LookupError, TypeError, RecursionError):
+            outcome = None
+        if outcome is None:
+            result["pending_publications_invalid"] += 1
+            result["integrity_errors"] += 1
+        else:
+            state, recoverable = outcome
+            result[f"pending_publications_{state}"] += 1
+            result["pending_publications_recoverable"] += recoverable
+
+
 def inspect(data):
-    """Count all stored snapshots/artifacts; never print private configuration data.
+    """Check snapshots, artifacts and pending publications and return aggregate counts.
 
     The selected data directory and its ancestors must be trusted and stable,
     as with runtime safe file reads. Inspect a stopped directory or backup.
@@ -133,6 +220,11 @@ def inspect(data):
         "historical_without_snapshot": 0,
         "snapshots_valid": 0,
         "artifacts_valid": 0,
+        "jobs_without_pending_publication": 0,
+        "pending_publications_staged": 0,
+        "pending_publications_published": 0,
+        "pending_publications_recoverable": 0,
+        "pending_publications_invalid": 0,
         "integrity_errors": 0,
     }
     with (
@@ -195,13 +287,17 @@ def inspect(data):
                     with (
                         _directory("jobs", storage) as jobs,
                         _directory(row["id"], jobs) as job,
-                        _regular_file(job, "source.pdf") as source,
+                        _regular_file(job, SOURCE_FILE) as source,
                     ):
                         source_hash = _copy_digest(source, None, lambda: None)
                         for snapshot in snapshots:
                             _inspect_snapshot(job, snapshot, source_hash, result)
                 except (OSError, ValueError):
                     result["integrity_errors"] += 1
+            if "report_publications" in tables:
+                _inspect_publications(con, data, result)
+            else:
+                result["jobs_without_pending_publication"] = result["jobs"]
             # Foreign-key checking also catches orphaned original/revision rows.
             result["integrity_errors"] += sum(
                 1 for _ in con.execute("PRAGMA foreign_key_check")
