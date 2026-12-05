@@ -653,6 +653,114 @@ describe("Browser interface", { concurrency: false }, () => {
         );
       }
 
+      test("history accepts legacy omissions and the current Flask attempt pairs", async () => {
+        const browser = await fromHistory(fixture.first);
+        assert.equal(state.jobs, fixture.first.jobs);
+        assert.equal(browser.elements.jobsError.hidden, true);
+
+        const oldStudy = { ...study };
+        delete oldStudy.latest_attempt_id;
+        delete oldStudy.latest_attempt_status;
+        const jobs = [oldStudy, legacy];
+        await observe(browser, { jobs });
+        assert.equal(state.jobs, jobs);
+        assert.equal(browser.elements.jobsError.hidden, true);
+
+        const runningAttempt = history("finishing");
+        await observe(browser, runningAttempt);
+        assert.equal(state.jobs, runningAttempt.jobs);
+        assert.equal(browser.elements.jobsError.hidden, true);
+      });
+
+      test("malformed attempt pairs preserve panels and Resume edits until valid history recovers", async () => {
+        const browser = createBrowser({
+          storage: new Map([["document-processor-language", "fr"]]),
+        });
+        await browser.respond(0, fixture.first);
+        const studyCard = card(browser, study.id);
+        const legacyCard = card(browser, legacy.id);
+        const loaded = open(browser, study.id);
+        await browser.respond(loaded.index, fixture.metrics.first);
+        await loaded.pending;
+        const loadedText = text(loaded.output);
+        assert.match(loadedText, /Tentative 1 :/);
+        const pending = open(browser, legacy.id);
+        editResume(browser);
+
+        const { latest_attempt_id: id, latest_attempt_status: status } = study;
+        const changedLegacy = {
+          ...legacy,
+          latest_attempt_id: id + 1,
+          latest_attempt_status: status,
+        };
+        const malformed = [
+          [id, null],
+          [id, undefined],
+          [null, status],
+          [undefined, status],
+          [null, undefined],
+          [undefined, null],
+          [String(id), status],
+          [true, status],
+          [0, status],
+          [1.5, status],
+          [Number.MAX_SAFE_INTEGER + 1, status],
+          [id, "queued"],
+        ];
+        for (const [attemptId, attemptStatus] of malformed) {
+          const invalid = {
+            ...study,
+            latest_attempt_id: attemptId,
+            latest_attempt_status: attemptStatus,
+          };
+          if (attemptId === undefined) delete invalid.latest_attempt_id;
+          if (attemptStatus === undefined) delete invalid.latest_attempt_status;
+          await observe(browser, {
+            ...fixture.first,
+            jobs: [changedLegacy, invalid],
+          });
+          assert.equal(browser.elements.jobsError.hidden, false);
+          assert.equal(
+            browser.elements.jobsError.textContent,
+            translations.fr["Cannot refresh analyses: "] +
+              translations.fr["error.invalid_response"],
+          );
+          assert.equal(state.jobs, fixture.first.jobs);
+          assert.equal(card(browser, study.id), studyCard);
+          assert.equal(card(browser, legacy.id), legacyCard);
+          assert.equal(panel(browser, study.id), loaded.output);
+          assert.equal(text(loaded.output), loadedText);
+          assert.equal(panel(browser, legacy.id), pending.output);
+          assert.equal(pending.output.textContent, translations.fr["Loading…"]);
+          assert.equal(browser.elements.resumeDialog.open, true);
+          assert.equal(browser.elements.resumeStale.hidden, true);
+          assert.equal(browser.elements.resumeRetry.disabled, false);
+          assert.equal(
+            browser.elements.resume_merge_tokens.value,
+            String(fixture.increases.merge_tokens),
+          );
+        }
+
+        await browser.respond(pending.index, fixture.metrics.legacy);
+        await pending.pending;
+        assert.equal(
+          pending.output.textContent,
+          translations.fr["No measurements for this historical job."],
+        );
+
+        const recovered = history("second");
+        await observe(browser, recovered);
+        assert.equal(browser.elements.jobsError.hidden, true);
+        assert.equal(state.jobsFailures, 0);
+        assert.equal(state.jobs, recovered.jobs);
+        assert.notEqual(card(browser, study.id), studyCard);
+        assert.equal(panel(browser, study.id), null);
+        assert.equal(card(browser, legacy.id), legacyCard);
+        assert.equal(panel(browser, legacy.id), pending.output);
+        assert.equal(getMetrics(browser), 2);
+        assertStaleResume(browser);
+      });
+
       test("returning to a tab observes a different failed attempt with identical timestamps", async () => {
         const browser = await fromHistory(fixture.first);
         const old = open(browser, study.id);
@@ -842,6 +950,11 @@ describe("Browser interface", { concurrency: false }, () => {
     });
 
     test("same-job attempt, status, update and configuration changes reject stale replies", async () => {
+      const initial = {
+        ...a(),
+        latest_attempt_id: 1,
+        latest_attempt_status: "failed",
+      };
       for (const change of [
         { queued_at: "queue-2" },
         { updated_at: "update-2" },
@@ -850,10 +963,10 @@ describe("Browser interface", { concurrency: false }, () => {
         { done_chunks: 2 },
         { configuration: { analysis_tokens: 4096 } },
       ]) {
-        const browser = await ready();
+        const browser = await ready([initial, b()]);
         const old = open(browser);
         const oldButton = button(browser, a().id);
-        await refresh(browser, [{ ...a(), ...change }, b()]);
+        await refresh(browser, [{ ...initial, ...change }, b()]);
         const beforeDetachedClick = browser.requests.length;
         await oldButton.handlers.click[0]();
         assert.equal(
@@ -1095,9 +1208,14 @@ describe("Browser interface", { concurrency: false }, () => {
     });
 
     test("late malformed metrics cannot change an invalidated panel or its pending replacement", async () => {
-      const browser = await ready();
+      const initial = {
+        ...a(),
+        latest_attempt_id: 1,
+        latest_attempt_status: "failed",
+      };
+      const browser = await ready([initial, b()]);
       const old = open(browser);
-      await refresh(browser, [{ ...a(), latest_attempt_id: 2 }, b()]);
+      await refresh(browser, [{ ...initial, latest_attempt_id: 2 }, b()]);
       const replacement = open(browser);
       await browser.respond(old.index, { runs: [null], steps: [null] });
       await old.pending;

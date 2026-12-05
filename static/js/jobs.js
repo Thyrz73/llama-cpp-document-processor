@@ -293,6 +293,16 @@ const validPublicConfig = (config) =>
         Number.isFinite(value),
   );
 
+function validLatestAttempt(job) {
+  const { latest_attempt_id: id, latest_attempt_status: status } = job;
+  // Legacy responses omit both fields. The history LEFT JOIN returns two nulls.
+  return (
+    (id === undefined && status === undefined) ||
+    (id === null && status === null) ||
+    (Number.isSafeInteger(id) && id > 0 && ATTEMPT_STATUSES.has(status))
+  );
+}
+
 function validHistoryJob(job) {
   if (
     !objectPayload(job) ||
@@ -325,11 +335,7 @@ function validHistoryJob(job) {
       typeof job.report_available !== "boolean") ||
     (job.cancel_requested != null &&
       ![true, false, 0, 1].includes(job.cancel_requested)) ||
-    (job.latest_attempt_id != null &&
-      (!Number.isSafeInteger(job.latest_attempt_id) ||
-        job.latest_attempt_id < 1)) ||
-    (job.latest_attempt_status != null &&
-      !ATTEMPT_STATUSES.has(job.latest_attempt_status))
+    !validLatestAttempt(job)
   )
     return false;
   if (job.configuration != null && !validPublicConfig(job.configuration))
