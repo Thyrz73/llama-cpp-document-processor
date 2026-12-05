@@ -167,8 +167,11 @@ function renderMetrics(output) {
       ),
     );
   }
-  if (!data.steps.length)
-    output.textContent = t("No measurements for this historical job.");
+  if (!data.steps.length) {
+    if (data.runs.length)
+      output.append(el("p", t("No step measurements recorded.")));
+    else output.textContent = t("No measurements for this historical job.");
+  }
   if (data.next_before)
     output.append(
       el(

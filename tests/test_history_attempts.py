@@ -351,6 +351,16 @@ class HistoryAttemptTests(unittest.TestCase):
                 "has_active_jobs": False,
             },
         )
+
+        # A retry can record a failed attempt before any step starts.
+        self.assertEqual(
+            self.other_browser.post(f"/api/jobs/{LEGACY_ID}/retry").status_code, 200
+        )
+        self.assertEqual(self.store.claim_next_job(), LEGACY_ID)
+        self.store.start_attempt(LEGACY_ID, None).finish("failed")
+        self.store.update_job(LEGACY_ID, status="failed")
+        runs_only = self.metrics(LEGACY_ID)
+
         actual = {
             "first": first,
             "changes": changes,
@@ -363,6 +373,7 @@ class HistoryAttemptTests(unittest.TestCase):
                 "finishing": finishing_metrics,
                 "finished": finished_metrics,
                 "legacy": legacy_metrics,
+                "runs_only": runs_only,
             },
         }
         self.assertEqual(actual, json.loads(FIXTURE.read_text(encoding="utf-8")))

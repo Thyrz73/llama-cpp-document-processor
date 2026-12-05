@@ -410,6 +410,27 @@
         "steps": 0
       }
     },
+    "runs_only": {
+      "next_before": null,
+      "runs": [
+        {
+          "duration_ms": 0.0,
+          "finished_at": "2026-01-01T00:00:00+00:00",
+          "id": 4,
+          "job_id": "00000000000000000000000000000063",
+          "provenance": {},
+          "queue_ms": null,
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "status": "failed"
+        }
+      ],
+      "steps": [],
+      "summary": {
+        "failed_steps": null,
+        "reused_steps": null,
+        "steps": 0
+      }
+    },
     "second": {
       "next_before": null,
       "runs": [

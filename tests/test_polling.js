@@ -653,6 +653,106 @@ describe("Browser interface", { concurrency: false }, () => {
         );
       }
 
+      test("a real failed attempt without steps stays visible and translates without another GET", async () => {
+        const metrics = fixture.metrics.runs_only;
+        const [attempt] = metrics.runs;
+        const browser = await ready([
+          {
+            ...legacy,
+            latest_attempt_id: attempt.id,
+            latest_attempt_status: attempt.status,
+          },
+        ]);
+        const { index, pending, output } = open(browser, legacy.id);
+        await browser.respond(index, metrics);
+        await pending;
+        const requests = browser.requests.length;
+        assert.equal(output.children.length, 2);
+        assert.match(
+          output.children[0].textContent,
+          new RegExp(`^Attempt ${attempt.id}: Failed`),
+        );
+        assert.equal(
+          output.children[1].textContent,
+          "No step measurements recorded.",
+        );
+
+        await button(browser, legacy.id).handlers.click[0]();
+        browser.elements.uiLanguage.value = "fr";
+        browser.elements.uiLanguage.handlers.change[0]();
+        assert.equal(panel(browser, legacy.id), output);
+        assert.equal(output.hidden, true);
+        assert.equal(
+          button(browser, legacy.id).attributes["aria-expanded"],
+          "false",
+        );
+        assert.equal(output.children.length, 2);
+        assert.match(
+          output.children[0].textContent,
+          new RegExp(`^Tentative ${attempt.id} : Échec`),
+        );
+        assert.equal(
+          output.children[1].textContent,
+          "Aucune mesure d’étape enregistrée.",
+        );
+        await button(browser, legacy.id).handlers.click[0]();
+        assert.equal(panel(browser, legacy.id), output);
+        assert.equal(output.hidden, false);
+        assert.equal(
+          button(browser, legacy.id).attributes["aria-expanded"],
+          "true",
+        );
+        assert.equal(browser.requests.length, requests);
+      });
+
+      test("multiple attempts without steps keep every summary and one empty-step message", async () => {
+        const metrics = fixture.metrics.runs_only;
+        const [failed] = metrics.runs;
+        const cancelled = { ...failed, id: failed.id + 1, status: "cancelled" };
+        const browser = await fromHistory({
+          jobs: [
+            {
+              ...legacy,
+              latest_attempt_id: cancelled.id,
+              latest_attempt_status: cancelled.status,
+            },
+          ],
+        });
+        const { index, pending, output } = open(browser, legacy.id);
+        await browser.respond(index, { ...metrics, runs: [cancelled, failed] });
+        await pending;
+        assert.deepEqual(
+          output.children.map((row) => row.textContent.split(" · ")[0]),
+          [
+            `Attempt ${cancelled.id}: Cancelled`,
+            `Attempt ${failed.id}: Failed`,
+            "No step measurements recorded.",
+          ],
+        );
+      });
+
+      test("fully empty metrics and metrics with steps retain their distinct display", async () => {
+        const browser = await fromHistory(fixture.first);
+        const empty = open(browser, legacy.id);
+        await browser.respond(empty.index, fixture.metrics.legacy);
+        await empty.pending;
+        assert.equal(
+          empty.output.textContent,
+          "No measurements for this historical job.",
+        );
+        assert.equal(empty.output.children.length, 0);
+
+        const measured = open(browser, study.id);
+        await browser.respond(measured.index, fixture.metrics.first);
+        await measured.pending;
+        assert.deepEqual(
+          measured.output.children.map(
+            (row) => row.textContent.split(" · ")[0],
+          ),
+          ["Attempt 1: Failed", "analysis"],
+        );
+      });
+
       test("history accepts legacy omissions and the current Flask attempt pairs", async () => {
         const browser = await fromHistory(fixture.first);
         assert.equal(state.jobs, fixture.first.jobs);
