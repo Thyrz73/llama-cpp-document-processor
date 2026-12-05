@@ -63,7 +63,7 @@ budgets. These are call counts, not measurements of inference speed or tokens.
 | Second merge hits output limit | 1 merge + 1 final = 2 | 9 |
 | Fourth section hits output limit | 5 sections + 2 merges + 1 final = 8 | 3 |
 | Final hits output limit | 1 final | 10 |
-| Report saving fails after completed final | 0 | 11 |
+| Report saving fails before publication intent, after completed final | 0 | 11 |
 
 A separate context fixture changes merge groups from four notes to two after
 increasing the merge budget. The old completed merge is rejected: the resumed
@@ -86,13 +86,19 @@ during reuse and streaming, successive revisions, restart recovery, normal retri
 attempt limits, and original generation-budget provenance. It asserts generation
 counts and proves one history lookup, one PDF read in the artifact layer and one
 historical manifest read for the compatible final-failure resume fixture.
-Additional restart regressions cover a committed resume before processing, a
-claimed job before attempt creation, and interruption after report publication
-before completion is recorded. The first two retain ten generations and need one
-final call; the last reuses all eleven completed generations with zero new calls
-and archives the previously published report. Weak-reference assertions check
-that historical result objects are released between pipeline lookups, and the
-model client's session is closed after completion.
+Additional restart regressions cover a committed Resume before processing, a
+claimed job before attempt creation, and interruption after final generation but
+before the publication intent. The first two retain ten generations and need one
+final call. The pre-intent saving case requeues under the saved attempt limit and
+the next attempt reuses all eleven generations, archiving the existing report
+when it saves. Weak-reference assertions check that historical result objects are
+released between lookups and that the model client's session closes after completion.
+
+After the publication intent commits, worker or startup recovery can verify the
+staged or installed report and finish the **same attempt** with zero generation
+calls, including at the saved attempt limit. An unfinished attempt blocks a new
+Retry or Resume. [Publication failure recovery](architecture.md#publication-failure-recovery) ·
+[Retry and Resume eligibility](api.md#progress-retries-and-cancellation).
 
 ## Limits
 

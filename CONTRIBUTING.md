@@ -61,6 +61,10 @@ Bug reports, fixes and improvements are welcome. This guide describes the workfl
 
 `tests/support.py` supplies only a word-count/identity mixin, a chat delta constructor and a finite SSE response. It imports no application code and owns no mutable model state. `FakeModel` in `test_v2.py` and `WordModel` in `test_reliability.py` keep their identities, call records, failure controls and completion text next to their assertions; each suite resets its own controls. Live and metric tests share the SSE response while encoding tests retain their real Requests adapter, UTF-8 bodies and byte fragmentation. Test discovery names remain unchanged. Run a focused suite with `.venv/bin/python -m unittest discover -s tests -p test_live.py`.
 
+## Report publication changes
+
+Use the [terminal-state sequence](docs/architecture.md#successful-report-completion) when changing saving, worker failure handling or startup recovery. Check who owns the attempt before and after the durable intent commit, and keep the saving step, attempt and job success in one transaction. Run `.venv/bin/python -m unittest discover -s tests -p test_report_publication.py` for the fault cases and see the [release restore check](docs/releasing.md#save-the-current-image-and-complete-state) for deployment verification.
+
 ## Commits
 
 - Make one logical change per commit; every commit should pass the checks.

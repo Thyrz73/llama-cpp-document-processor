@@ -6,20 +6,11 @@ For the first tagged release, follow [release gates, exact-image backup and Dock
 
 ## Update
 
-Wait for the queue to empty, then stop the processor and back up its state:
+Before updating, follow the [backup and disposable restore procedure](releasing.md#save-the-current-image-and-complete-state). Drain the queue, resolve report publications in the original data directory, stop every writer, and verify that `report_publications` is empty where present. Keep the coherent database, complete data tree, deployment configuration and exact old application image together.
 
-```bash
-docker compose stop document-processor
-umask 077
-tar -czf "../document-processor-backup-$(date +%Y%m%d-%H%M%S).tar.gz" \
-  .env config/system_prompt.txt data
-```
+Shutdown waits up to 5 seconds for the worker, then attempts one checkpoint with a 1-second lock timeout. `sqlite_checkpoint_incomplete` reports busy/incomplete outcomes and frame counts; `sqlite_checkpoint_failed` reports SQLite exceptions without their private messages. `worker_shutdown_timeout` means an operation did not cooperate within the worker wait. A raw backup preserves any matching WAL and SHM files alongside the database. The WAL can contain committed changes missing from the main file. The SHM is SQLite's transient WAL index, which SQLite can rebuild. Let SQLite manage the sidecars. Ordinary `synchronous=NORMAL` writes can still lose recent commits on power failure. [SQLite checkpoint results](https://www.sqlite.org/pragma.html#pragma_wal_checkpoint) · [WAL persistence](https://www.sqlite.org/wal.html#the_wal_file) · [Publication durability scope](architecture.md#durability-scope).
 
-Keep the old source revision or image and Compose files for rollback. Confirm that all processor instances and other writers have actually stopped before making this raw copy. Preserve the complete `data/` directory, including any `jobs.sqlite3-wal` and `jobs.sqlite3-shm` files. Do not delete these files manually or assume that `jobs.sqlite3` alone is complete merely because SIGTERM was sent.
-
-Shutdown waits up to 5 seconds for the worker, then attempts one checkpoint with a 1-second lock timeout. `sqlite_checkpoint_incomplete` reports busy/incomplete outcomes and frame counts; `sqlite_checkpoint_failed` reports SQLite exceptions without their private messages. `worker_shutdown_timeout` means an operation did not cooperate within the worker wait. In these cases, keep the WAL: SQLite recovers committed changes at the next open. `synchronous=NORMAL` still permits loss of recent commits on power failure; these shutdown changes do not strengthen that durability guarantee.
-
-For a coherent database-only backup while SQLite is active, use its [online backup mechanism](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.backup), such as `source.backup(target)` with explicitly closed source and destination connections. It includes committed WAL data. This does not atomically snapshot PDFs, reports and manifests alongside the database; stop processing for a complete application backup. A raw copy of live DB/WAL files is not a substitute for this mechanism. See also [SQLite checkpoint results](https://www.sqlite.org/pragma.html#pragma_wal_checkpoint) and [WAL persistence](https://www.sqlite.org/wal.html#the_wal_file).
+`Connection.backup()` can produce a coherent database-only snapshot including committed WAL data. Explicitly close the source and destination connections. For a release, make a complete stopped backup so PDFs, reports and manifests match the database. Copying active database files is unsupported. [SQLite backup API](https://www.sqlite.org/backup.html).
 
 Update the source from the intended branch, then:
 
@@ -37,7 +28,7 @@ Check an existing report download, profile settings and a new small PDF. No mode
 
 ## What happens to existing jobs
 
-Startup adds missing SQLite columns/tables without deleting old results. Interrupted running jobs return to the queue; pending cancellations become cancelled. Failed/cancelled jobs wait for Retry.
+Startup applies missing additive migrations through schema **9**. Version 8 adds pending report records, and version 9 adds their nullable staging basename. Older reports and attempts need no backfill. Startup first checks pending publications and can finish a verified report on the original attempt. It requeues ordinary interrupted work and completes pending cancellations. The saved limit still applies before starting another attempt. [Publication failure recovery](architecture.md#publication-failure-recovery) · [Retry and Resume eligibility](api.md#progress-retries-and-cancellation).
 
 New jobs save resolved options, OCR settings, source hash, system prompt and task templates in a private snapshot. Retries keep it. **Changing prompts, profiles or environment values applies to new analyses.** Credentials and the backend URL remain runtime settings.
 
@@ -45,7 +36,9 @@ Work files live under `data/jobs/<id>/artifacts/<configuration-hash>/`. A manife
 
 Old completed reports remain downloadable. Incomplete jobs without snapshots get current settings and a `legacy_recomputed` warning; original files remain. The UTF-8 correction also recomputes generated steps saved before that correction on retry, while retaining compatible extraction. See [UTF-8 handling](utf8-correction.md).
 
-A replaced published report is archived under `previous_reports/<hash>.md`. There is no automatic cleanup.
+A replaced report is archived under `previous_reports/<hash>.md`. There is no automatic cleanup.
+
+## Inspecting saved data
 
 To inspect a stopped data directory or backup without starting a worker:
 
@@ -60,12 +53,12 @@ The inspector also checks pending report publications against the owning job, at
 | Counter | Meaning |
 | --- | --- |
 | `jobs_without_pending_publication` | Jobs with no publication record. In schemas 1–7 all jobs are in this count. |
-| `pending_publications_staged` | The recorded staging file matches, and the report destination is absent or a safe regular file. |
+| `pending_publications_staged` | The recorded staging file matches, and the report destination is absent or a single-link regular file. |
 | `pending_publications_published` | The current report file matches and the SQLite completion is still pending. Schema 8 can verify only this file location. |
 | `pending_publications_recoverable` | Verified staged or published records eligible to finish on startup. A verified intent with cancellation requested still counts as staged or published and is excluded here. |
 | `pending_publications_invalid` | Records with inconsistent ownership or metadata, an unverifiable source, or no safely verifiable report. Each adds an integrity error. Other checks can report additional errors for the same underlying damage. |
 
-Inspection ends after verification. Report installation and SQLite completion occur during processor recovery. A backup that copies a pending report onto a different inode or device can make the record unverifiable even with an identical digest.
+The inspector only verifies files and metadata. The processor installs and commits reports during recovery. For a release backup, require all four `pending_publications_*` counters to be zero and `jobs_without_pending_publication` to equal `jobs`. The invalid counter includes orphaned records, so the job count alone is insufficient. Run inspection on the original stopped, checkpointed storage when diagnosing a pending intent. A copied file with a different device or inode fails identity verification even with an identical digest. [Supported storage](storage-retention.md#storage-for-report-publication).
 
 ## Prompts
 
@@ -75,6 +68,6 @@ Updating the code provides these templates to new jobs. The private `config/syst
 
 ## Rollback
 
-Stop the processor and save post-update data separately. Restore the old application **and its matching pre-update data/configuration backup together**. Do not merge SQLite databases or let old code resume newer execution state. Versions with numbered schema migrations refuse to start on a database upgraded by a newer version (`Database error: …`).
+Use the [image and state rollback procedure](releasing.md#roll-back-image-and-matching-state-together). Save post-update state separately and restore the old image with its verified pre-update data and configuration. Restore the whole state together even if the schema number matches. Versions with numbered migrations refuse a newer schema at startup (`Database error: …`).
 
 Recent Markdown reports can be retained separately. Keep both backups until the chosen version and downloads are verified. llama.cpp needs no restart.

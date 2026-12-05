@@ -75,7 +75,7 @@ Keep these same `-f` options for later Compose commands. The base installation n
 4. Choose **View** to read the formatted report in a new tab, or **Download** to save the original Markdown.
 
 - **Cancel** stops a queued analysis at once and a running one at its next safe point.
-- **Resume…** opens a dialog for failed or cancelled analyses. **Retry** keeps the currently selected saved configuration, including any previous budget changes. **Resume with adjusted budgets** lets you increase analysis, merge and final output tokens while keeping all other settings. The server validates the budgets before queuing the analysis; compatible finished steps are reused. Older analyses without saved budgets can still use Retry. Create a new analysis to change other settings or prompts.
+- **Resume…** opens a dialog for failed or cancelled analyses. **Retry** keeps the currently selected saved configuration, including any previous budget changes. **Resume with adjusted budgets** lets you increase analysis, merge and final output tokens while keeping all other settings. Both actions require the previous attempt to have finished and an attempt to remain available. Compatible finished steps are reused. Older analyses without saved budgets can still use Retry. Create a new analysis to change other settings or prompts.
 - **History** keeps every analysis; finished ones can be deleted one by one or in bulk.
 
 See [using the interface in detail](docs/usage.md) for report names, the reader, live output and history.
@@ -160,11 +160,11 @@ data/jobs/<id>/
   previous_reports/                   # Earlier published reports, when replaced
 ```
 
-- After a restart, interrupted analyses return to the queue unless their cancellation was requested. Compatible finished steps are reused after dependency and file-hash checks.
+- On restart, a verified pending report publication can finish its original attempt without another model call. Ordinary interrupted analyses return to the queue unless their cancellation was requested. Compatible finished steps are reused after dependency and file-hash checks. See [report completion and recovery](docs/architecture.md#successful-report-completion).
 - Old jobs without saved settings are recomputed with a warning. Files and metrics are kept until the analysis is deleted from the history; there is no automatic cleanup.
 - See [artifact growth and retention](docs/storage-retention.md) for the storage tradeoffs and a future retention proposal that remains disabled by default.
 - Startup applies numbered SQLite migrations ([database.py](document_processor/database.py)): each runs once, in its own transaction, and only adds tables, columns or indexes. A database already upgraded by a newer version stops startup with a `Database error: …` message; restore a matching backup before downgrading.
-- Preserve `.env`, `config/system_prompt.txt` and `data/` across updates. Stop all processor instances before a raw copy and keep any SQLite WAL/SHM files with the database. Shutdown attempts a checkpoint but cannot guarantee that `jobs.sqlite3` alone contains every committed change if another writer remains active or the checkpoint is incomplete. Back up the old source or image too if you may need to roll back, and follow [migration and rollback](docs/migration-v2.md#update) for coherent backup options.
+- Before a release backup, drain the queue, resolve pending reports and stop all writers. Verify that `report_publications` is empty where present. Keep the coherent database, complete `data/` tree, deployment configuration and matching application image together, then verify a restore in a separate disposable directory. Follow the [release backup and rollback procedure](docs/releasing.md#save-the-current-image-and-complete-state) for WAL/SHM handling and verification.
 - Never commit private configuration, documents or reports. The supplied ignore files exclude common private paths; check what you stage.
 
 ## Troubleshooting and limits
@@ -181,6 +181,7 @@ curl -f http://127.0.0.1:9932/api/health
 - **Database errors:** check `data/` ownership and write permissions.
 - **Backend unavailable:** check the container's access to `LLAMA_BASE_URL` and the optional key.
 - **Context or output limit:** inspect the saved settings and failure information under **Resume…**. Increasing the affected output budget may help with output exhaustion, but does not enlarge the context window or guarantee success. Context limitations may require a new analysis with smaller inputs or suitable context settings. Retry preserves the selected configuration. Truncated output fails, with no automatic continuation.
+- **Report recovery required:** restore storage access or free space, then restart the processor with the original data directory so it can resolve the saving attempt. See [publication failure recovery](docs/architecture.md#publication-failure-recovery).
 - **OCR failure:** check language packs, page complexity and container memory. Large PDFs may exceed memory limits despite small upload sizes.
 - **Garbled accents:** see [UTF-8 handling and old reports](docs/utf8-correction.md).
 - **Empty reasoning panel:** the backend may not emit it. Live output shows only the current/latest pass and may be incomplete.

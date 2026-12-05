@@ -8,7 +8,13 @@ Each job retains its PDF, immutable configuration, published report and bounded 
 
 `artifacts/<configuration-hash>/` contains extracted text, chunks, section notes, merge levels, final output, evidence, checks and a hash-verified manifest. Recomputing a named artifact replaces it; additional sections/merge layouts and legacy configuration directories can leave older paths behind. Unused artifacts are not swept.
 
-Before replacing a published report, the pipeline archives it as `previous_reports/<sha256>.md`, named from the existing report's file hash. Identical report contents reuse the same archive path; distinct contents add files. Storage therefore grows with source size, distinct reports, artifact layouts and attempts, rather than just the number of visible history rows.
+Before replacing the current report file, the pipeline archives its raw bytes as `previous_reports/<sha256>.md`. It publishes the archive atomically without overwriting an existing entry and verifies the digest before reusing one. Distinct contents add files. Storage grows with source size, distinct reports, artifact layouts and attempts. A crash can leave private staging files or an archive temporary linked to its canonical digest name. There is no automatic sweep.
+
+## Storage for report publication
+
+Use one processor instance with private, writable job directories on a persistent local filesystem. The data root and its parent path must stay stable and under trusted administration. Keep the uploaded PDF, report, stage and archive files under application control. Publication relies on stable device and inode identity and modification timestamps, safe directory-relative file operations, regular single-link source and report files, hard-link creation within the archive directory, crash-atomic same-directory rename, and effective file, directory and SQLite journal syncs. A local Docker bind mount can satisfy these requirements when its backing filesystem provides them.
+
+Shared multi-host or network filesystems and storage layers that cannot supply these semantics are outside the supported durability scope. Memory-backed storage cannot preserve state across host loss. Corruption, ineffective flushes, external edits or directory moves, and loss of the data root are outside the recovery guarantee. A copy can change device or inode even when the bytes and timestamps match, including when copied to another directory on the same filesystem. Resolve pending publications in the original storage before taking a portable release backup. [Publication barriers](architecture.md#durability-scope) · [Release backups](releasing.md#save-the-current-image-and-complete-state).
 
 ## Proposed retention, disabled by default
 
@@ -20,4 +26,6 @@ Keep the current report, source PDF, configuration, manifest and verified interm
 
 History deletion commits SQLite removal before cleaning the job's private UUID directory. It refuses active jobs and unfinished attempts, and retains unsafe/shared filesystem paths. A crash or cleanup warning can leave an orphan directory; there is no automatic orphan purge. Deleting SQLite rows may leave reusable pages rather than shrink the database file.
 
-Any future retention implementation must preserve these ownership checks and coherent backup requirements. See [history deletion](api.md#history-deletion) and [data, updates and backups](../README.md#data-updates-and-backups).
+Cleanup can reconcile an archive link left by interrupted publication. After checking the tree, it requires the exact private temporary and canonical digest names in the application-owned archive directory, with both entries accounting for the inode's two links and contents matching the digest. It syncs the archive and directories before unlinking the private name and syncs the archive directory again. An unverified or externally shared link leaves the tree in place.
+
+Any future retention implementation must preserve these ownership checks and coherent backup requirements. [History deletion](api.md#history-deletion) · [Data, updates and backups](../README.md#data-updates-and-backups).

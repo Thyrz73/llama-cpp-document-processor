@@ -1,6 +1,6 @@
 # Release 2.0.0 preparation: measured validation
 
-Evidence collected on 8 November 2026. Preparation started at `5c5320e36446553eeef41849eec2e8874e243e08`, matching GitHub. The health response now additionally exposes the existing application version `2.0.0`; SQL, extraction, generation, snapshots and retention behavior are unchanged by release preparation.
+The functional results and measurements below were collected on 8 November 2026 for the initial `2.0.0` preparation at `ed6616b` (`5c5320e` plus the additive health-version change). They predate durable report publication and the subsequent job-reading changes. See [current publication regression coverage](#h-01-report-completion-and-recovery) and [release gates](releasing.md#gates-before-merging-and-publishing).
 
 ## Functional and static checks
 
@@ -16,17 +16,17 @@ The sandbox blocks local sockets. Integration tests and the smoke used the same 
 
 [GitHub Actions run 42431324774](https://github.com/Thyrz73/llama-cpp-document-processor/actions/runs/42431324774) succeeded for **5c5320e**, including Python/JS checks, Compose validation and Docker build. Its recorded run span was 00:46:56–00:48:20 UTC on 8 November 2026. This is evidence for the starting revision, not for later local commits.
 
-Docker is unavailable on the local WSL2 execution environment. Therefore **the new constrained image smoke has not been executed in Docker here**. CI now runs it after building the image, with no external network, 512 Mio RAM, no extra swap, 0.75 CPU, 64 PIDs, an init process and `OMP_THREAD_LIMIT=1`. Require this check on the final PR head after an authorized push. No remote workflow was triggered by this preparation.
+Docker was unavailable in the WSL2 environment used for these results. The constrained image smoke remained outstanding at that revision. CI runs it after building the image, with no external network, 512 Mio RAM, no extra swap, 0.75 CPU, 64 PIDs, an init process and `OMP_THREAD_LIMIT=1`. Require this check on the final PR head after an authorized push.
 
 The single CI job remains: no speedup from parallelizing setup has been demonstrated. Dockerfiles, runtime dependency pins and the existing Compose limits are preserved.
 
 ## Comparable source-baseline measurements
 
-No historical timing capture from step 00 was found. The reference is therefore **reconstructed**, not presented as numbers recorded during step 00: `f55eb017ed947b7d07e436e4c00c3c26d9f65bb6`, the immediate parent of step-01 commit `8a8b938`. Its source was exported without checkout, merge or rebase.
+The **reconstructed step-00 reference** uses `f55eb017ed947b7d07e436e4c00c3c26d9f65bb6`, the immediate parent of step-01 commit `8a8b938`. Both it and the initial release preparation candidate (`ed6616b`) were measured on 8 November 2026.
 
-Both variants ran on the same unrestricted WSL2 host with Python 3.12.16, SQLite 3.53.1, PyMuPDF 1.28.2, pypdf 6.21.4, Flask 3.1.3, Waitress 3.0.2 and Tesseract 5.5.0 (`eng+fra`, one OCR thread). Using the current locked dependencies for both isolates source changes; it does not recreate unknown historical machine/package conditions. Three fresh component processes and three empty-queue Waitress/worker processes per variant were measured sequentially. See [raw samples](benchmarks/release-2.0.0.json).
+Both variants ran on the same unrestricted WSL2 host with Python 3.12.16, SQLite 3.53.1, PyMuPDF 1.28.2, pypdf 6.21.4, Flask 3.1.3, Waitress 3.0.2 and Tesseract 5.5.0 (`eng+fra`, one OCR thread). Both used the same locked dependencies at release preparation to isolate source changes. Three fresh component processes and three empty-queue Waitress/worker processes per variant were measured sequentially. [Raw samples](benchmarks/release-2.0.0.json).
 
-| Metric | Reconstructed step 00 | Release preparation |
+| Metric | Reconstructed step 00 (`f55eb01`) | Initial release preparation (`ed6616b`) |
 | --- | ---: | ---: |
 | SQL list/order, 100 of 1,000 jobs | 865.019 µs | 178.993 µs |
 | SQL global active-job lookup | 46.898 µs | 2.700 µs |
@@ -49,16 +49,17 @@ Extraction and idle-memory figures are medians of three observations. The text f
 
 ## Reproduce
 
-From a clean repository with Python 3.12 locked dependencies, Tesseract `eng`/`fra`, and permission to bind loopback sockets:
+Use the dependencies locked at `ed6616b` with Python 3.12, Tesseract `eng`/`fra`, and permission to bind loopback sockets. From the repository, with that environment in `.venv`:
 
 ```bash
 release_reference=$(mktemp -d /tmp/processor-step00-XXXXXX)
+release_candidate=$(mktemp -d /tmp/processor-ed6616b-XXXXXX)
 git archive f55eb017ed947b7d07e436e4c00c3c26d9f65bb6 | tar -x -C "$release_reference"
-.venv/bin/python tests/benchmark_release.py \
+git archive ed6616b5ad06d62e60d2ee092f4be6e3eb79f7b1 | tar -x -C "$release_candidate"
+.venv/bin/python "$release_candidate/tests/benchmark_release.py" \
   --repository "$release_reference" --label f55eb01 > /tmp/processor-baseline.json
-.venv/bin/python tests/benchmark_release.py \
-  --repository "$PWD" --label release > /tmp/processor-release.json
-.venv/bin/python tests/smoke_container.py
+.venv/bin/python "$release_candidate/tests/benchmark_release.py" \
+  --repository "$release_candidate" --label ed6616b > /tmp/processor-release.json
 ```
 
 Use the **same Python executable and dependency environment** for both benchmark commands, set no real backend credentials, and avoid concurrent tests/workloads during timing. Each benchmark uses disposable data, forces a non-serving loopback backend and forbids Requests transport in component measurements. No user database/PDF is opened. The reference directory and output files can be retained for review.
@@ -73,6 +74,6 @@ No snapshot, old report, manifest or `previous_reports/` is removed. Existing id
 
 ## H-01 report completion and recovery
 
-Schema version 8 records pending report publications for attempts made after the upgrade. Existing reports, archives and revision history need no backfill. Follow the established backup and image rollback procedure for the schema upgrade. Keep SQLite and the job files together. Pending-publication recovery verifies file identity on the original filesystem as well as SHA-256, so a restored copy whose file identity changed falls back to ordinary startup recovery and the saved attempt limit. [Architecture and recovery contract](architecture.md#successful-report-completion)
+Schema **9** adds staged-report recovery to the schema 8 intent records. Existing reports, archives and revision history need no backfill. Verify that pending publications are resolved on the original storage before rehearsing the restore of a complete backup with its matching image. [Report completion and recovery](architecture.md#successful-report-completion) · [Release backup and rollback](releasing.md#save-the-current-image-and-complete-state).
 
-The deterministic fault suite exercises both report routes before and after the terminal commit, interruptions on each side of the report rename, failures during saving-step, provenance, attempt and job writes, independent cleanup and worker failure reporting, and cancellation before completion. It verifies last-attempt recovery without a new model call or attempt, rejection of stale or damaged output, preservation of revision ownership and archives, and idempotent restart.
+`tests/test_report_publication.py` covers process exits on both sides of the intent, rename and terminal commit boundaries, file and directory sync failures, SQLite commit failures, and interrupted archive cleanup. It checks last-attempt recovery without a new model call or attempt, source and report identity, malformed metadata, cancellation, version 8 compatibility and repeated startup. `tests/test_pipeline_resume.py` covers report route visibility and verified artifact reuse before the intent. These fault tests check recovery behavior on disposable storage. The historical timings above do not measure publication sync latency or target-host power-loss behavior.
