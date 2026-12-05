@@ -1,5 +1,6 @@
 """History removal uses isolated SQLite and storage; no worker or model runs."""
 
+import hashlib
 import os
 import sqlite3
 import tempfile
@@ -10,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app
-from document_processor import jobs
+from document_processor import files, jobs
 from document_processor.application import create_app
 from document_processor.jobs import JobStore
 
@@ -277,6 +278,84 @@ class HistoryDeletionTests(unittest.TestCase):
         self.assertEqual(self.delete().json["warning_code"], "delete_files_unsafe")
         self.assertTrue(shared.exists())
         self.assertTrue((self.directory / "rapport_final.md").exists())
+
+    def test_deletion_reconciles_only_owned_archive_links_for_the_target_job(self):
+        content = b"# Historique\r\n"
+        name = hashlib.sha256(content).hexdigest() + ".md"
+        archive = self.directory / "previous_reports"
+        archive.mkdir(mode=0o700)
+        temporary = archive / (".archive-" + "a" * 32 + ".tmp")
+        temporary.write_bytes(content)
+        os.link(temporary, archive / name)
+
+        other = self.add_job("b" * 32)
+        other_report = other / "rapport_final.md"
+        other_report.write_bytes(content)
+        files.archive_report(other, lambda: None)
+        other_archive = other / "previous_reports" / name
+        before = other_archive.stat()
+
+        response = self.delete()
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json["deleted"])
+        self.assertIsNone(response.json["warning_code"])
+        self.assertFalse(self.directory.exists())
+        self.assertEqual(list(other_archive.parent.iterdir()), [other_archive])
+        self.assertEqual(other_archive.read_bytes(), content)
+        self.assertEqual(other_archive.stat().st_ino, before.st_ino)
+        self.assertEqual(other_archive.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(other_report.read_bytes(), content)
+
+    def test_archive_links_with_insufficient_ownership_evidence_are_retained(self):
+        content = b"# Historical archive"
+        digest = hashlib.sha256(content).hexdigest()
+        for index, case in enumerate(
+            (
+                "external",
+                "digest",
+                "name",
+                "third link",
+                "unrelated unsafe entry",
+                "writable archive",
+            )
+        ):
+            with self.subTest(case=case):
+                identifier = f"{index + 1:032x}"
+                directory = self.add_job(identifier)
+                archive = directory / "previous_reports"
+                archive.mkdir(mode=0o700)
+                temporary = archive / (
+                    ".archive-audited.tmp"
+                    if case == "name"
+                    else ".archive-" + "a" * 32 + ".tmp"
+                )
+                temporary.write_bytes(content)
+                canonical = archive / (
+                    ("0" * 64 if case == "digest" else digest) + ".md"
+                )
+                outside = self.data / (identifier + ".md")
+                if case == "external":
+                    outside.write_bytes(content)
+                    os.link(outside, canonical)
+                else:
+                    os.link(temporary, canonical)
+                if case == "third link":
+                    os.link(temporary, outside)
+                if case == "unrelated unsafe entry":
+                    os.mkfifo(directory / "unsafe")
+                if case == "writable archive":
+                    archive.chmod(0o770)
+
+                response = self.delete(identifier)
+                self.assertTrue(response.json["deleted"])
+                self.assertEqual(response.json["warning_code"], "delete_files_unsafe")
+                self.assertEqual(canonical.read_bytes(), content)
+                self.assertEqual(temporary.read_bytes(), content)
+                self.assertEqual(
+                    canonical.stat().st_nlink, 3 if case == "third link" else 2
+                )
+                if outside.exists():
+                    self.assertEqual(outside.read_bytes(), content)
 
     def test_symlinked_jobs_parent_is_retained(self):
         original = self.data / "jobs"

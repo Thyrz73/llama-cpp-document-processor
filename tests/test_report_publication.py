@@ -1241,6 +1241,7 @@ class ReportPublicationTests(unittest.TestCase):
                 store = JobStore(data_dir)
                 with closing(store):
                     report = store.job_dir(job_id) / REPORT_FILE
+                    archive = report.parent / "previous_reports" / ARCHIVE_NAME
                     old_entry = report.read_bytes() == OLD
                     self.assertEqual(old_entry, index < 4)
                     with store.connect() as con:
@@ -1263,12 +1264,7 @@ class ReportPublicationTests(unittest.TestCase):
                         store.get_job(job_id)["status"],
                         "done" if index == 7 else "running",
                     )
-                    self.assertEqual(
-                        (
-                            report.parent / "previous_reports" / ARCHIVE_NAME
-                        ).read_bytes(),
-                        OLD,
-                    )
+                    self.assertEqual(archive.read_bytes(), OLD)
                     store.initialize()
                     job_status = "queued" if index < 3 else "done"
                     run_status = "interrupted" if index < 3 else "done"
@@ -1280,12 +1276,44 @@ class ReportPublicationTests(unittest.TestCase):
                     self.assertEqual(metrics["steps"][0]["status"], run_status)
                     store.initialize()
                     self.assertEqual(store.metrics(job_id), metrics)
-                    self.assertEqual(
-                        (
-                            report.parent / "previous_reports" / ARCHIVE_NAME
-                        ).read_bytes(),
-                        OLD,
-                    )
+                    self.assertEqual(archive.read_bytes(), OLD)
+                    if boundary == "archive link":
+                        self.assert_interrupted_archive_cleanup(store, job_id, archive)
+
+    def assert_interrupted_archive_cleanup(self, store, job_id, archive):
+        [temporary] = archive.parent.glob(".archive-*.tmp")
+        original = archive.stat()
+        self.assertEqual(original.st_nlink, 2)
+        self.assertEqual(temporary.stat().st_ino, original.st_ino)
+        self.assertEqual(store.request_cancel(job_id), ("cancelled", "cancelled"))
+        self.assertIsNone(store.delete_job(job_id))
+
+        sync = os.fsync
+
+        def fail_archive_sync(descriptor):
+            if descriptor_path(descriptor) == archive.parent:
+                raise OSError(errno.EIO, "Archive directory sync failed")
+            sync(descriptor)
+
+        with patch.object(files.os, "fsync", side_effect=fail_archive_sync):
+            self.assertEqual(store.remove_files(job_id), "delete_files_failed")
+        self.assertTrue(temporary.exists())
+        self.assertEqual(archive.stat().st_nlink, 2)
+
+        # A later cleanup failure leaves the recovered archive available with
+        # its original bytes and inode. Repeating cleanup is safe.
+        with patch.object(jobs.shutil, "rmtree", side_effect=PermissionError) as remove:
+            remove.avoids_symlink_attacks = True
+            for _ in range(2):
+                self.assertEqual(store.remove_files(job_id), "delete_files_failed")
+                self.assertEqual(list(archive.parent.iterdir()), [archive])
+                self.assertEqual(archive.read_bytes(), OLD)
+                current = archive.stat()
+                self.assertEqual(current.st_nlink, 1)
+                self.assertEqual(current.st_ino, original.st_ino)
+                self.assertEqual(current.st_mtime_ns, original.st_mtime_ns)
+        self.assertIsNone(store.remove_files(job_id))
+        self.assertFalse(archive.parent.parent.exists())
 
 
 def crash_at_boundary(root, boundary):

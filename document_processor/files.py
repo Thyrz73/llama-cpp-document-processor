@@ -17,6 +17,12 @@ from typing import BinaryIO, TypeGuard
 from .observability import current_job_id, event
 from .report_text import REPORT_FILE
 
+REPORT_ARCHIVE_DIR = "previous_reports"
+_ARCHIVE_TEMP_PREFIX = ".archive-"
+_ARCHIVE_TEMP_NAME = re.compile(
+    rf"{re.escape(_ARCHIVE_TEMP_PREFIX)}[0-9a-f]{{32}}\.tmp"
+)
+_ARCHIVE_REPORT_NAME = re.compile(r"[0-9a-f]{64}\.md")
 _REPORT_STAGE_PREFIX = f".{REPORT_FILE}."
 _REPORT_STAGE_NAME = re.compile(
     rf"{re.escape(_REPORT_STAGE_PREFIX)}[0-9a-f]{{32}}\.tmp"
@@ -369,9 +375,9 @@ def archive_report(directory: Path, check_cancelled: Callable[[], None]) -> None
             return
         check_cancelled()
         with suppress(FileExistsError):
-            os.mkdir("previous_reports", mode=0o700, dir_fd=job)
-        with _directory("previous_reports", job) as archive:
-            temporary = f".archive-{secrets.token_hex(16)}.tmp"
+            os.mkdir(REPORT_ARCHIVE_DIR, mode=0o700, dir_fd=job)
+        with _directory(REPORT_ARCHIVE_DIR, job) as archive:
+            temporary = f"{_ARCHIVE_TEMP_PREFIX}{secrets.token_hex(16)}.tmp"
             descriptor = os.open(
                 temporary,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -406,3 +412,81 @@ def archive_report(directory: Path, check_cancelled: Callable[[], None]) -> None
                         os.fsync(existing.fileno())
             os.fsync(archive)
         os.fsync(job)
+
+
+def reconcile_archive_links(directory: Path, linked_names: list[str]) -> bool:
+    """Remove proven publication aliases after a job's deletion preflight.
+
+    The application owns the job tree and has stopped writing to it. Only
+    accept pairs inside its archive directory that account for both links to
+    the same inode and contain the bytes named by the canonical digest.
+    """
+    try:
+        with (
+            _directory(directory.parent) as jobs,
+            _directory(directory.name, jobs) as job,
+            _directory(REPORT_ARCHIVE_DIR, job) as archive,
+            ExitStack() as opened,
+        ):
+            archive_info = os.fstat(archive)
+            if (
+                archive_info.st_uid != os.geteuid()
+                or archive_info.st_mode & 0o022
+                or archive_info.st_dev != os.fstat(job).st_dev
+            ):
+                return False
+            groups: dict[tuple[int, ...], list[tuple[str, BinaryIO]]] = {}
+            for name in linked_names:
+                if not (
+                    _ARCHIVE_TEMP_NAME.fullmatch(name)
+                    or _ARCHIVE_REPORT_NAME.fullmatch(name)
+                ):
+                    return False
+                stream = opened.enter_context(
+                    _regular_file(archive, name, single_link=False)
+                )
+                info = os.fstat(stream.fileno())
+                if (
+                    info.st_nlink != 2
+                    or info.st_dev != archive_info.st_dev
+                    or info.st_uid != archive_info.st_uid
+                ):
+                    return False
+                groups.setdefault(_stat_state(info), []).append((name, stream))
+
+            aliases = []
+            for state, group in groups.items():
+                if len(group) != 2:
+                    return False
+                (temporary, _), (name, published) = sorted(
+                    group, key=lambda pair: pair[0]
+                )
+                if (
+                    not _ARCHIVE_TEMP_NAME.fullmatch(temporary)
+                    or not _ARCHIVE_REPORT_NAME.fullmatch(name)
+                    or _copy_digest(published, None, lambda: None)
+                    != name.removesuffix(".md")
+                ):
+                    return False
+                os.fsync(published.fileno())
+                aliases.append((temporary, name, state))
+
+            # Keep the canonical link durable even if removal of the job is interrupted.
+            os.fsync(archive)
+            os.fsync(job)
+            for temporary, name, state in aliases:
+                if any(
+                    _stat_state(os.stat(entry, dir_fd=archive, follow_symlinks=False))
+                    != state
+                    for entry in (temporary, name)
+                ):
+                    return False
+                os.unlink(temporary, dir_fd=archive)
+            os.fsync(archive)
+    except ValueError:
+        return False
+    except OSError as exc:
+        if exc.errno in _UNVERIFIABLE_PATH:
+            return False
+        raise
+    return True

@@ -26,8 +26,10 @@ from .config import fingerprint, increase_budgets, public_config
 from .contracts import ArtifactHistory, ConfigurationRevision, PublicJobConfig
 from .errors import Cancelled, ProcessingError
 from .files import (
+    REPORT_ARCHIVE_DIR,
     is_report_staging_name,
     matches_report_publication,
+    reconcile_archive_links,
     report_file_identity,
     source_file_state,
 )
@@ -366,7 +368,8 @@ class JobStore:
 
         Retain the entire tree if ownership is uncertain (links, mounts, special
         files or an unsafe rmtree implementation). Never follow a stored filename
-        or artifact path. A cleanup error is a warning, not a database rollback:
+        or artifact path. Reconcile verified archive aliases after the tree check.
+        A cleanup error is a warning, not a database rollback:
         some files may already be gone and history removal is still durable.
         Return None, "delete_files_unsafe" or "delete_files_failed".
         """
@@ -391,6 +394,8 @@ class JobStore:
             def walk_error(error):
                 raise error
 
+            archive = directory / REPORT_ARCHIVE_DIR
+            linked_archives = []
             for root, dirs, files in os.walk(
                 directory, followlinks=False, onerror=walk_error
             ):
@@ -403,9 +408,16 @@ class JobStore:
                         or not (
                             stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
                         )
-                        or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)
                     ):
                         return "delete_files_unsafe"
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+                        if path.parent != archive:
+                            return "delete_files_unsafe"
+                        linked_archives.append(path.name)
+            if linked_archives and not reconcile_archive_links(
+                directory, linked_archives
+            ):
+                return "delete_files_unsafe"
             shutil.rmtree(directory)
         except RuntimeError:
             # Path.resolve raises RuntimeError for symlink loops on Python 3.12.
