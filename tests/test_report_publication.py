@@ -1,0 +1,783 @@
+"""Exercise durable report publication with real SQLite and disposable files."""
+
+import errno
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+import test_pipeline_resume as resume
+
+from document_processor import database, files, pipeline
+from document_processor.jobs import JobStore, Recorder
+from document_processor.report_text import REPORT_FILE
+
+OLD = b"# Historical report\r\n"
+ARCHIVE_NAME = hashlib.sha256(OLD).hexdigest() + ".md"
+
+
+def descriptor_path(descriptor):
+    return Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+
+
+def observe_commits(observe):
+    """Instrument real SQLite context-manager commits, including failed commits."""
+    exit_transaction = database._Connection.__exit__
+
+    def exit_with_observer(con, *exc):
+        if exc[0] is None and con.in_transaction:
+            return observe(con, lambda: exit_transaction(con, *exc))
+        return exit_transaction(con, *exc)
+
+    return patch.object(database._Connection, "__exit__", exit_with_observer)
+
+
+def synchronous(con):
+    return con.execute("PRAGMA synchronous").fetchone()[0]
+
+
+def new_trial(maximum=1):
+    trial = resume.PipelineResumeTests()
+    trial.setUp()
+    trial.settings = replace(trial.settings, max_job_attempts=maximum)
+    trial.bind_application()
+    trial.create()
+    return trial
+
+
+def report_path(trial):
+    return trial.store.job_dir(trial.job_id) / REPORT_FILE
+
+
+def pending_before_rename(trial):
+    with (
+        patch.object(
+            pipeline, "install_staged_report", side_effect=resume.PublicationCrash
+        ),
+        trial.assertRaises(resume.PublicationCrash),
+    ):
+        trial.execute()
+    return trial.assert_publication_pending()
+
+
+def deny_commit(con, finish):
+    def authorize(operation, arg, *_):
+        if operation == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    con.set_authorizer(authorize)
+    try:
+        return finish()
+    finally:
+        con.set_authorizer(None)
+
+
+class ReportPublicationTests(unittest.TestCase):
+    def new_job(self, maximum=1):
+        trial = new_trial(maximum)
+        self.addCleanup(trial.doCleanups)
+        return trial
+
+    def test_archive_and_report_sync_order_and_scoped_wal_commits(self):
+        for existing_archive in (False, True):
+            with self.subTest(existing_archive=existing_archive):
+                self.assert_archive_and_report_sync_order(existing_archive)
+
+    def assert_archive_and_report_sync_order(self, existing_archive):
+        fsync, link, rename = os.fsync, os.link, os.replace
+        verify = files._matches_report_file
+        trial = self.new_job()
+        report = report_path(trial)
+        job = report.parent
+        archive = job / "previous_reports"
+        report.write_bytes(OLD)
+        if existing_archive:
+            archive.mkdir()
+            (archive / ARCHIVE_NAME).write_bytes(OLD)
+        reader = JobStore(trial.store.data_dir)
+        self.addCleanup(reader.close)
+        with trial.store.connect() as original:
+            self.assertEqual(synchronous(original), 1)
+
+        events, ordinary_policies, staged_bytes = [], [], []
+
+        def sync(descriptor):
+            path = descriptor_path(descriptor)
+            if path.parent == archive:
+                self.assertEqual(path.read_bytes(), OLD)
+                label = (
+                    "archive bytes"
+                    if path.name.startswith(".archive-")
+                    else "existing archive bytes"
+                )
+            elif path.name.startswith(files._REPORT_STAGE_PREFIX):
+                staged_bytes.append(path.read_bytes())
+                label = "staged bytes"
+            else:
+                label = path.name if path != job else "job directory"
+            fsync(descriptor)
+            events.append(label)
+
+        def link_archive(source, destination, **kwargs):
+            events.append("archive link")
+            return link(source, destination, **kwargs)
+
+        def install(source, destination, **kwargs):
+            if destination == REPORT_FILE:
+                self.assertEqual(reader.get_job(trial.job_id)["status"], "running")
+                self.assertEqual(report.read_bytes(), OLD)
+                with reader.connect() as con:
+                    row = con.execute(
+                        "SELECT staging_name FROM report_publications"
+                    ).fetchone()
+                self.assertEqual(row["staging_name"], source)
+            result = rename(source, destination, **kwargs)
+            if destination == REPORT_FILE:
+                events.append("install")
+            return result
+
+        def verify_report(*args, **kwargs):
+            self.assertEqual(reader.get_job(trial.job_id)["status"], "running")
+            verified = verify(*args, **kwargs)
+            self.assertTrue(verified)
+            events.append("verify")
+            return verified
+
+        def commit(con, finish):
+            policy = synchronous(con)
+            if policy == 2:
+                self.assertEqual(reader.get_job(trial.job_id)["status"], "running")
+                result = finish()
+                events.append(("commit", policy))
+                return result
+            ordinary_policies.append(policy)
+            return finish()
+
+        with (
+            patch.object(os, "fsync", side_effect=sync),
+            patch.object(os, "link", side_effect=link_archive),
+            patch.object(os, "replace", side_effect=install),
+            patch.object(files, "_matches_report_file", side_effect=verify_report),
+            observe_commits(commit),
+        ):
+            trial.assert_calls(trial.execute(), section=8, merge=2, final=1)
+        self.assertEqual(staged_bytes, [report.read_bytes()])
+        self.assertEqual((archive / ARCHIVE_NAME).read_bytes(), OLD)
+        self.assertEqual(
+            events,
+            ["archive bytes", "archive link"]
+            + (["existing archive bytes"] if existing_archive else [])
+            + [
+                "previous_reports",
+                "job directory",
+                "jobs",
+                "data",
+                "staged bytes",
+                "job directory",
+                ("commit", 2),
+                "install",
+                "job directory",
+                "verify",
+                ("commit", 2),
+            ],
+        )
+        self.assertTrue(ordinary_policies)
+        self.assertEqual(set(ordinary_policies), {1})
+        with trial.store.connect() as restored:
+            self.assertIs(restored, original)
+            self.assertEqual(synchronous(restored), 1)
+        trial.assert_done()
+        trial.assert_report_status(200)
+        self.assertIsNone(trial.publication())
+
+    def test_sync_failures_before_intent_leave_previous_report_and_clean_stage(self):
+        for failure in (
+            "archive bytes",
+            "archive directory",
+            "staged bytes",
+            "stage directory",
+        ):
+            with self.subTest(failure=failure):
+                self.assert_pre_intent_sync_failure(failure)
+
+    def assert_pre_intent_sync_failure(self, failure):
+        fsync = os.fsync
+        trial = self.new_job()
+        report = report_path(trial)
+        report.write_bytes(OLD)
+        error = OSError(errno.EIO, "simulated report sync error")
+
+        def sync(descriptor):
+            path = descriptor_path(descriptor)
+            if path.name.startswith(".archive-"):
+                kind = "archive bytes"
+            elif path.name == "previous_reports":
+                kind = "archive directory"
+            elif path.name.startswith(files._REPORT_STAGE_PREFIX):
+                kind = "staged bytes"
+            elif path == report.parent and list(
+                path.glob(f"{files._REPORT_STAGE_PREFIX}*.tmp")
+            ):
+                kind = "stage directory"
+            else:
+                kind = None
+            if kind == failure:
+                raise error
+            fsync(descriptor)
+
+        with patch.object(os, "fsync", side_effect=sync):
+            self.assertIs(trial.execute_observing_error(), error)
+        self.assertEqual(report.read_bytes(), OLD)
+        self.assertEqual(list(report.parent.rglob("*.tmp")), [])
+        self.assertIsNone(trial.publication())
+        self.assertEqual(trial.store.get_job(trial.job_id)["status"], "failed")
+        self.assertEqual(trial.steps()[1]["report"]["status"], "failed")
+        trial.assert_report_status(409)
+
+    def test_failed_rename_sync_models_filesystem_loss_before_terminal_commit(self):
+        trial = self.new_job(maximum=2)
+        trial.failure = ("final", 1, "output_limit")
+        trial.assert_calls(trial.execute(), section=8, merge=2, final=1)
+        prior_attempt = trial.steps()[0]
+        trial.resume(final_tokens=512)
+        report = report_path(trial)
+        report.write_bytes(OLD)
+        previous_inode = report.stat().st_ino
+        snapshot = trial.store.load_config(trial.job_id)
+        old_entry = report.with_name("model-old-entry")
+        fsync, rename = os.fsync, os.replace
+        error = OSError(errno.EIO, "simulated post-rename directory sync error")
+
+        def remember_old_entry(source, destination, **kwargs):
+            if destination == REPORT_FILE:
+                report.rename(old_entry)
+            return rename(source, destination, **kwargs)
+
+        def sync(descriptor):
+            if descriptor_path(descriptor) == report.parent and old_entry.exists():
+                raise error
+            fsync(descriptor)
+
+        with (
+            patch.object(os, "replace", side_effect=remember_old_entry),
+            patch.object(os, "fsync", side_effect=sync),
+        ):
+            self.assertIs(trial.execute_observing_error(), error)
+        pending = trial.assert_publication_pending()
+        published = report.read_bytes()
+        published_inode = report.stat().st_ino
+        self.assertNotEqual(published, OLD)
+        self.assertEqual(
+            (report.parent / "previous_reports" / ARCHIVE_NAME).read_bytes(), OLD
+        )
+
+        # Model storage retaining the pre-rename directory and SQLite retaining
+        # its latest commit. Keep both original inodes, as a crash would.
+        staged = report.with_name(pending["staging_name"])
+        report.rename(staged)
+        old_entry.rename(report)
+        self.assertEqual(
+            (report.read_bytes(), report.stat().st_ino), (OLD, previous_inode)
+        )
+        self.assertEqual(
+            (staged.read_bytes(), staged.stat().st_ino), (published, published_inode)
+        )
+        trial.assert_report_status(409)
+        calls, models = list(trial.calls), list(trial.models)
+
+        def fail_recovery_sync(descriptor):
+            if descriptor_path(descriptor) == report.parent:
+                raise error
+            fsync(descriptor)
+
+        with (
+            patch.object(os, "fsync", side_effect=fail_recovery_sync),
+            self.assertRaises(OSError),
+        ):
+            trial.store.initialize()
+        self.assertEqual(tuple(trial.assert_publication_pending()), tuple(pending))
+        self.assertEqual(report.stat().st_ino, published_inode)
+        self.assertFalse(staged.exists())
+
+        trial.restart()
+        trial.assert_done()
+        self.assertEqual(
+            (report.read_bytes(), report.stat().st_ino), (published, published_inode)
+        )
+        self.assertFalse(staged.exists())
+        with trial.client.get(f"/api/jobs/{trial.job_id}/report") as response:
+            self.assertEqual((response.status_code, response.data), (200, published))
+        completed, historical = trial.store.metrics(trial.job_id)["runs"]
+        self.assertEqual(
+            (completed["id"], historical), (pending["run_id"], prior_attempt)
+        )
+        self.assertEqual(
+            trial.store.load_attempt_config(trial.job_id, completed["id"]), snapshot
+        )
+        self.assertEqual(trial.store.attempt_count(trial.job_id), 2)
+        self.assertEqual((trial.calls, trial.models), (calls, models))
+        self.assertIsNone(trial.publication())
+
+    def test_modeled_database_loss_without_intent_keeps_surviving_report_private(self):
+        trial = self.new_job()
+        before_intent = trial.root / "before-intent.sqlite3"
+        prepare = Recorder.prepare_report
+
+        def snapshot_then_prepare(recorder, *args, **kwargs):
+            with (
+                closing(sqlite3.connect(trial.store.db_path)) as source,
+                closing(sqlite3.connect(before_intent)) as target,
+            ):
+                source.backup(target)
+            return prepare(recorder, *args, **kwargs)
+
+        with (
+            patch.object(Recorder, "prepare_report", snapshot_then_prepare),
+            patch.object(
+                trial.store, "complete_report", side_effect=resume.PublicationCrash
+            ),
+            self.assertRaises(resume.PublicationCrash),
+        ):
+            trial.execute()
+        pending = trial.assert_publication_pending()
+        report = report_path(trial)
+        self.assertEqual(
+            files.report_file_identity(report.stat()), pending["file_identity"]
+        )
+        trial.store.close()
+        # Deliberately roll SQLite back past a durable intent. This state models
+        # the audit's independent SQL loss, outside SQLite's durability contract.
+        os.replace(before_intent, trial.store.db_path)
+        trial.restart()
+        self.assertIsNone(trial.publication())
+        self.assertEqual(
+            files.report_file_identity(report.stat()), pending["file_identity"]
+        )
+        self.assertEqual(trial.store.get_job(trial.job_id)["status"], "queued")
+        self.assertEqual(trial.steps()[0]["status"], "interrupted")
+        trial.assert_report_status(409)
+        self.assertEqual(trial.execute(), [])
+        self.assertEqual(trial.store.get_job(trial.job_id)["error_code"], "retry_limit")
+        self.assertEqual(trial.store.attempt_count(trial.job_id), 1)
+        trial.assert_report_status(409)
+
+    def test_intent_terminal_and_recovery_commit_failures(self):
+        for failing_commit in (1, 2):
+            with self.subTest(failing_commit=failing_commit):
+                self.assert_recoverable_commit_failure(failing_commit)
+
+    def assert_recoverable_commit_failure(self, failing_commit):
+        trial = self.new_job()
+        report = report_path(trial)
+        report.write_bytes(OLD)
+        policies, failed_connections = [], []
+
+        def fail_at_commit(con, finish):
+            policy = synchronous(con)
+            if policy == 2:
+                policies.append(policy)
+                if len(policies) == failing_commit:
+                    failed_connections.append(con)
+                    try:
+                        return deny_commit(con, finish)
+                    finally:
+                        self.assertFalse(con.in_transaction)
+            return finish()
+
+        with observe_commits(fail_at_commit):
+            self.assertIsInstance(
+                trial.execute_observing_error(), sqlite3.DatabaseError
+            )
+        self.assertEqual(policies, [2] * failing_commit)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            failed_connections[0].execute("SELECT 1")
+        with trial.store.connect() as con:
+            self.assertIsNot(con, failed_connections[0])
+            self.assertEqual(synchronous(con), 1)
+        if failing_commit == 1:
+            self.assertEqual(report.read_bytes(), OLD)
+            self.assertEqual(
+                list(report.parent.glob(f"{files._REPORT_STAGE_PREFIX}*.tmp")), []
+            )
+            self.assertIsNone(trial.publication())
+            self.assertEqual(trial.store.get_job(trial.job_id)["status"], "failed")
+            trial.assert_report_status(409)
+            return
+
+        pending = trial.assert_publication_pending()
+        expected = report.read_bytes()
+        self.assertNotEqual(expected, OLD)
+        startup_policies = []
+
+        def fail_recovery(con, finish):
+            startup_policies.append(synchronous(con))
+            return deny_commit(con, finish)
+
+        with observe_commits(fail_recovery), self.assertRaises(sqlite3.DatabaseError):
+            trial.store.initialize()
+        self.assertEqual(startup_policies, [2])
+        self.assertEqual(tuple(trial.assert_publication_pending()), tuple(pending))
+        calls, models = list(trial.calls), list(trial.models)
+        trial.restart()
+        trial.assert_done()
+        self.assertEqual(report.read_bytes(), expected)
+        self.assertEqual(trial.store.attempt_count(trial.job_id), 1)
+        self.assertEqual((trial.calls, trial.models), (calls, models))
+        self.assertIsNone(trial.publication())
+        with trial.store.connect() as con:
+            self.assertEqual(synchronous(con), 1)
+
+    def test_uncertain_intent_commit_retains_the_exact_stage_for_recovery(self):
+        trial = self.new_job()
+        report = report_path(trial)
+        error = sqlite3.OperationalError("simulated error reported after commit")
+
+        def report_error_after_commit(con, finish):
+            result = finish()
+            if synchronous(con) == 2:
+                raise error
+            return result
+
+        with observe_commits(report_error_after_commit):
+            self.assertIs(trial.execute_observing_error(), error)
+        pending = trial.assert_publication_pending()
+        staged = report.with_name(pending["staging_name"])
+        expected = staged.read_bytes()
+        self.assertFalse(report.exists())
+        trial.restart()
+        trial.assert_done()
+        self.assertEqual(report.read_bytes(), expected)
+        self.assertFalse(staged.exists())
+        self.assertIsNone(trial.publication())
+        self.assertEqual(trial.store.attempt_count(trial.job_id), 1)
+
+    def test_recovery_installs_the_new_inode_even_when_the_previous_bytes_match(self):
+        trial = self.new_job(maximum=2)
+        trial.assert_calls(trial.execute(), section=8, merge=2, final=1)
+        report = report_path(trial)
+        previous, old_inode = report.read_bytes(), report.stat().st_ino
+        trial.store.update_job(trial.job_id, status="failed")
+        trial.retry()
+        pending = pending_before_rename(trial)
+        staged = report.with_name(pending["staging_name"])
+        self.assertEqual(staged.read_bytes(), previous)
+        new_inode = staged.stat().st_ino
+        self.assertNotEqual(new_inode, old_inode)
+        self.assertEqual(report.stat().st_ino, old_inode)
+        calls, models = list(trial.calls), list(trial.models)
+        trial.restart()
+        trial.assert_done()
+        trial.assert_report_status(200)
+        self.assertEqual(
+            (report.read_bytes(), report.stat().st_ino), (previous, new_inode)
+        )
+        self.assertEqual(trial.steps()[0]["id"], pending["run_id"])
+        self.assertFalse(staged.exists())
+        self.assertEqual(trial.store.attempt_count(trial.job_id), 2)
+        self.assertEqual((trial.calls, trial.models), (calls, models))
+
+    def test_invalid_staging_name_file_destination_or_ownership_cannot_install(self):
+        for invalid in (
+            "path",
+            "unrecorded",
+            "copy",
+            "digest",
+            "symlink",
+            "hardlink",
+            "destination link",
+            "attempt",
+            "cancelled",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assert_stage_rejected(invalid)
+
+    def assert_stage_rejected(self, invalid):
+        trial = self.new_job()
+        report = report_path(trial)
+        report.write_bytes(OLD)
+        pending = pending_before_rename(trial)
+        staged = report.with_name(pending["staging_name"])
+        if invalid == "path":
+            with trial.store.connect() as con:
+                con.execute(
+                    "UPDATE report_publications SET staging_name=?",
+                    (f"./{staged.name}",),
+                )
+        elif invalid == "unrecorded":
+            staged.rename(
+                report.with_name(f"{files._REPORT_STAGE_PREFIX}{'0' * 32}.tmp")
+            )
+        elif invalid == "copy":
+            moved = staged.rename(report.with_name("moved-stage"))
+            staged.write_bytes(moved.read_bytes())
+        elif invalid == "digest":
+            info = staged.stat()
+            staged.write_bytes(b"!" + staged.read_bytes()[1:])
+            os.utime(staged, ns=(info.st_atime_ns, info.st_mtime_ns))
+            self.assertEqual(
+                files.report_file_identity(staged.stat()), pending["file_identity"]
+            )
+        elif invalid == "symlink":
+            moved = staged.rename(report.with_name("moved-stage"))
+            staged.symlink_to(moved)
+        elif invalid == "hardlink":
+            os.link(staged, report.with_name("linked-stage"))
+        elif invalid == "destination link":
+            moved = report.rename(report.with_name("moved-current"))
+            report.symlink_to(moved)
+        elif invalid == "attempt":
+            trial.store.start_attempt(trial.job_id, "").finish("failed")
+        else:
+            response = trial.client.post(f"/api/jobs/{trial.job_id}/cancel")
+            self.assertEqual(response.status_code, 202)
+        original_entry = report.lstat().st_ino
+        with patch.object(
+            files, "install_staged_report", wraps=files.install_staged_report
+        ) as install:
+            trial.restart()
+        install.assert_not_called()
+        self.assertEqual(report.lstat().st_ino, original_entry)
+        self.assertEqual(report.read_bytes(), OLD)
+        self.assertIsNone(trial.publication())
+        outcome = "cancelled" if invalid == "cancelled" else "queued"
+        self.assertEqual(trial.store.get_job(trial.job_id)["status"], outcome)
+        trial.assert_report_status(409)
+
+    def test_stage_creation_refuses_a_preexisting_private_name(self):
+        trial = self.new_job()
+        report = report_path(trial)
+        external = trial.root / "external.txt"
+        external.write_bytes(OLD)
+        token = "0" * 32
+        collision = report.with_name(f"{files._REPORT_STAGE_PREFIX}{token}.tmp")
+        collision.symlink_to(external)
+        with patch.object(files.secrets, "token_hex", return_value=token):
+            self.assertIsInstance(trial.execute_observing_error(), FileExistsError)
+        self.assertTrue(collision.is_symlink())
+        self.assertEqual(external.read_bytes(), OLD)
+        self.assertFalse(report.exists())
+        self.assertIsNone(trial.publication())
+        trial.assert_report_status(409)
+
+    def test_v8_pending_rows_survive_migration_and_use_only_the_current_name(self):
+        v8 = database.MIGRATIONS[:8]
+        for published in (False, True):
+            with self.subTest(published=published):
+                with patch.object(database, "MIGRATIONS", v8):
+                    trial = self.new_job()
+                self.assertEqual(trial.store.claim_next_job(), trial.job_id)
+                recorder = trial.store.start_attempt(trial.job_id, "")
+                step, _ = recorder.start("saving", "report")
+                report = report_path(trial)
+                report.write_bytes(OLD)
+                text = "# Version 8 report\n"
+                with files.stage_report(report.parent, text) as (job, name, info):
+                    with trial.store.connect() as con:
+                        con.execute(
+                            "INSERT INTO report_publications VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, '{}', 0, 0)",
+                            (
+                                trial.job_id,
+                                recorder.run_id,
+                                step,
+                                trial.original_root.name,
+                                "historic.md",
+                                files.report_file_identity(info),
+                                info.st_size,
+                                hashlib.sha256(text.encode()).hexdigest(),
+                            ),
+                        )
+                    if published:
+                        files.install_staged_report(job, name)
+                historical = dict(trial.publication())
+
+                def break_migration(con):
+                    database._add_report_staging_name(con)
+                    raise sqlite3.OperationalError(
+                        "simulated error after staging-name DDL"
+                    )
+
+                with (
+                    patch.object(database, "MIGRATIONS", v8 + ((9, break_migration),)),
+                    self.assertRaises(sqlite3.OperationalError),
+                ):
+                    database.initialize(trial.store.db_path)
+                self.assertEqual(dict(trial.publication()), historical)
+                with trial.store.connect() as con:
+                    self.assertEqual(
+                        con.execute(
+                            "SELECT MAX(version) FROM schema_migrations"
+                        ).fetchone()[0],
+                        8,
+                    )
+
+                database.initialize(trial.store.db_path)
+                self.assertEqual(
+                    dict(trial.publication()), {**historical, "staging_name": None}
+                )
+                trial.restart()
+                expected = (
+                    ("done", "done", 200, text.encode())
+                    if published
+                    else ("queued", "interrupted", 409, OLD)
+                )
+                self.assertEqual(
+                    trial.store.get_job(trial.job_id)["status"], expected[0]
+                )
+                self.assertEqual(trial.steps()[0]["status"], expected[1])
+                trial.assert_report_status(expected[2])
+                self.assertEqual(report.read_bytes(), expected[3])
+                self.assertEqual(report.with_name(name).exists(), not published)
+                self.assertEqual(trial.store.attempt_count(trial.job_id), 1)
+                self.assertIsNone(trial.publication())
+
+    def test_abrupt_exit_before_and_after_each_durable_publication_boundary(self):
+        phases = (
+            "archive link",
+            "staged file sync",
+            "before intent commit",
+            "after intent commit",
+            "rename",
+            "directory sync",
+            "before terminal commit",
+            "after terminal commit",
+        )
+        repo = Path(__file__).resolve().parents[1]
+        for index, boundary in enumerate(phases):
+            with (
+                self.subTest(boundary=boundary),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary)
+                child = subprocess.run(
+                    [sys.executable, __file__, "--crash", str(root), boundary],
+                    cwd=repo,
+                    env={**os.environ, "PYTHONPATH": str(repo)},
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                self.assertEqual(child.returncode, 79, child.stderr)
+                data_dir, job_id = json.loads((root / "location.json").read_text())
+                store = JobStore(data_dir)
+                with closing(store):
+                    report = store.job_dir(job_id) / REPORT_FILE
+                    old_entry = report.read_bytes() == OLD
+                    self.assertEqual(old_entry, index < 4)
+                    with store.connect() as con:
+                        records = con.execute(
+                            "SELECT * FROM report_publications"
+                        ).fetchall()
+                    self.assertEqual(len(records), int(3 <= index < 7))
+                    if records:
+                        pending = records[0]
+                        expected_file = (
+                            report.with_name(pending["staging_name"])
+                            if old_entry
+                            else report
+                        )
+                        self.assertEqual(
+                            files.report_file_identity(expected_file.stat()),
+                            pending["file_identity"],
+                        )
+                    self.assertEqual(
+                        store.get_job(job_id)["status"],
+                        "done" if index == 7 else "running",
+                    )
+                    self.assertEqual(
+                        (
+                            report.parent / "previous_reports" / ARCHIVE_NAME
+                        ).read_bytes(),
+                        OLD,
+                    )
+                    store.initialize()
+                    job_status = "queued" if index < 3 else "done"
+                    run_status = "interrupted" if index < 3 else "done"
+                    self.assertEqual(store.get_job(job_id)["status"], job_status)
+                    self.assertEqual(report.read_bytes() == OLD, index < 3)
+                    self.assertEqual(store.attempt_count(job_id), 1)
+                    metrics = store.metrics(job_id)
+                    self.assertEqual(metrics["runs"][0]["status"], run_status)
+                    self.assertEqual(metrics["steps"][0]["status"], run_status)
+                    store.initialize()
+                    self.assertEqual(store.metrics(job_id), metrics)
+                    self.assertEqual(
+                        (
+                            report.parent / "previous_reports" / ARCHIVE_NAME
+                        ).read_bytes(),
+                        OLD,
+                    )
+
+
+def crash_at_boundary(root, boundary):
+    """Stop a worker process without closing SQLite or running Python cleanup."""
+    logging.disable(logging.CRITICAL)
+    tempfile.tempdir = str(root)
+    trial = new_trial()
+    report = report_path(trial)
+    report.write_bytes(OLD)
+    (root / "location.json").write_text(
+        json.dumps((str(trial.store.data_dir), trial.job_id))
+    )
+    fsync, link, rename = os.fsync, os.link, os.replace
+    commit_count = 0
+
+    def stop(label):
+        if label == boundary:
+            os._exit(79)
+
+    def sync(descriptor):
+        fsync(descriptor)
+        path = descriptor_path(descriptor)
+        if path.name.startswith(files._REPORT_STAGE_PREFIX):
+            stop("staged file sync")
+        if path == report.parent and report.read_bytes() != OLD:
+            stop("directory sync")
+
+    def publish_archive(*args, **kwargs):
+        result = link(*args, **kwargs)
+        stop("archive link")
+        return result
+
+    def publish_report(source, destination, **kwargs):
+        result = rename(source, destination, **kwargs)
+        if destination == REPORT_FILE:
+            stop("rename")
+        return result
+
+    def commit(con, finish):
+        nonlocal commit_count
+        if synchronous(con) != 2:
+            return finish()
+        commit_count += 1
+        transaction = "intent" if commit_count == 1 else "terminal"
+        stop(f"before {transaction} commit")
+        result = finish()
+        stop(f"after {transaction} commit")
+        return result
+
+    with (
+        patch.object(os, "fsync", side_effect=sync),
+        patch.object(os, "link", side_effect=publish_archive),
+        patch.object(os, "replace", side_effect=publish_report),
+        observe_commits(commit),
+    ):
+        trial.execute()
+    raise AssertionError(f"Process-exit boundary was not reached: {boundary}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--crash":
+        crash_at_boundary(Path(sys.argv[2]), sys.argv[3])
+    else:
+        unittest.main()

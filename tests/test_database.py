@@ -167,6 +167,85 @@ class ThreadConnectionsTests(unittest.TestCase):
         with database.connect(self.path) as con:
             self.assertEqual(con.execute("PRAGMA synchronous").fetchone()[0], 2)  # FULL
 
+    def test_durable_policy_restores_wal_and_rollback_journal_settings(self):
+        for mode, ordinary, durable in (
+            ("wal", 1, 2),
+            ("delete", 2, 3),
+            ("delete", 3, 3),
+        ):
+            with self.subTest(mode=mode, ordinary=ordinary):
+                with self.connections.transaction() as con:
+                    self.assertEqual(
+                        con.execute(f"PRAGMA journal_mode={mode}").fetchone()[0], mode
+                    )
+                    con.execute(f"PRAGMA synchronous={ordinary}")
+                with (
+                    self.assertRaisesRegex(RuntimeError, "roll back"),
+                    self.connections.transaction(durable=True) as raised,
+                ):
+                    self.assertIs(raised, con)
+                    self.assertFalse(raised.in_transaction)
+                    self.assertEqual(
+                        raised.execute("PRAGMA synchronous").fetchone()[0], durable
+                    )
+                    raised.execute(INSERT_JOB, ("rolled_back",))
+                    raise RuntimeError("roll back")
+                with self.connections.transaction() as again:
+                    self.assertIs(again, con)
+                    self.assertEqual(
+                        again.execute("PRAGMA synchronous").fetchone()[0], ordinary
+                    )
+                self.assertEqual(self.job_ids(), [])
+                with self.connections.transaction(durable=True) as raised:
+                    self.assertEqual(
+                        raised.execute("PRAGMA synchronous").fetchone()[0], durable
+                    )
+                    raised.execute(INSERT_JOB, ("committed",))
+                self.assertEqual(self.job_ids(), ["committed"])
+                with self.connections.transaction() as again:
+                    self.assertEqual(
+                        again.execute("PRAGMA synchronous").fetchone()[0], ordinary
+                    )
+                    again.execute("DELETE FROM jobs")
+
+    def test_durable_policy_rejects_memory_journal(self):
+        with self.connections.transaction() as con:
+            self.assertEqual(
+                con.execute("PRAGMA journal_mode=MEMORY").fetchone()[0], "memory"
+            )
+        with (
+            self.assertRaisesRegex(sqlite3.OperationalError, "needs a disk journal"),
+            self.connections.transaction(durable=True),
+        ):
+            self.fail("A memory journal cannot support durable publication.")
+        with self.connections.transaction() as again:
+            self.assertIsNot(again, con)
+
+    def test_restore_failure_retires_connection_after_a_successful_commit(self):
+        execute = database._Connection.execute
+
+        def fail_restore(con, sql, *args):
+            if sql == "PRAGMA synchronous=1":
+                self.assertFalse(con.in_transaction)
+                raise sqlite3.OperationalError(
+                    "simulated synchronous restoration error"
+                )
+            return execute(con, sql, *args)
+
+        with (
+            patch.object(database._Connection, "execute", fail_restore),
+            self.assertLogs("document-processor", level="WARNING") as logs,
+            self.connections.transaction(durable=True) as failed,
+        ):
+            failed.execute(INSERT_JOB, ("committed",))
+        self.assertIn("sqlite_policy_restore_failed", "\n".join(logs.output))
+        with self.assertRaises(sqlite3.ProgrammingError):
+            failed.execute("SELECT 1")
+        self.assertEqual(self.job_ids(), ["committed"])
+        with self.connections.transaction() as again:
+            self.assertIsNot(again, failed)
+            self.assertEqual(again.execute("PRAGMA synchronous").fetchone()[0], 1)
+
     def test_an_error_rolls_back_and_keeps_the_connection(self):
         with (
             self.assertRaisesRegex(RuntimeError, "simulated failure"),

@@ -489,7 +489,7 @@ class StepRunIndexTests(unittest.TestCase):
             ]
 
     def test_fresh_schema_and_every_supported_upgrade_preserve_existing_rows(self):
-        for version in range(8):
+        for version in range(9):
             with self.subTest(version=version):
                 store = self.open_store(f"v{version}")
                 if version:
@@ -525,7 +525,7 @@ class StepRunIndexTests(unittest.TestCase):
                     for old, new in zip(rows, migrated[table], strict=True):
                         self.assertEqual({name: new[name] for name in old}, old)
                 ledger = self.assert_schema(store)
-                self.assertEqual([row[0] for row in ledger], list(range(1, 9)))
+                self.assertEqual([row[0] for row in ledger], list(range(1, 10)))
                 self.assertEqual(ledger[:version], applied)
                 database.initialize(store.db_path)
                 self.assertEqual(self.assert_schema(store), ledger)

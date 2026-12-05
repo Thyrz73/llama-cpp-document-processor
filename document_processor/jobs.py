@@ -119,12 +119,12 @@ class JobStore:
             OrderedDict()
         )
 
-    def connect(self):
+    def connect(self, *, durable=False):
         """Open a transaction on the jobs database, on this thread's connection (see database.ThreadConnections).
 
         The block cannot contain another one, so do not call other JobStore methods inside it.
         """
-        return self._connections.transaction()
+        return self._connections.transaction(durable=durable)
 
     def close(self, *, checkpoint=True):
         """Close only the caller's connection, optionally attempting a WAL checkpoint.
@@ -144,14 +144,14 @@ class JobStore:
         event("workspace_ready", status="available")
         database.initialize(self.db_path)
         recovered_reports = []
-        with self.connect() as con:
+        with self.connect(durable=True) as con:
             con.execute("BEGIN IMMEDIATE")
             pending = con.execute(
                 "SELECT job_id, run_id FROM report_publications"
             ).fetchall()
             for job_id, run_id in pending:
                 try:
-                    report = self._complete_report(con, job_id, run_id)
+                    report = self._complete_report(con, job_id, run_id, recovery=True)
                 except Cancelled:
                     report = None
                 if report is None:
@@ -525,15 +525,15 @@ class JobStore:
             )
 
     def complete_report(self, job_id, run_id):
-        """Publish the successful job, saving step and attempt outcome together."""
-        with self.connect() as con:
+        """Commit job, saving step and attempt success after a synced report install."""
+        with self.connect(durable=True) as con:
             con.execute("BEGIN IMMEDIATE")
             report = self._complete_report(con, job_id, run_id)
             if report is None:
                 raise RuntimeError("The published report could not be verified.")
         self._log_report_completion(report)
 
-    def _complete_report(self, con, job_id, run_id):
+    def _complete_report(self, con, job_id, run_id, *, recovery=False):
         """Complete only the current attempt's exact report inside the write transaction."""
         report = con.execute(
             """SELECT p.*, j.cancel_requested
@@ -566,7 +566,12 @@ class JobStore:
         except (LookupError, ProcessingError):
             return None
         if not matches_report_publication(
-            directory, report["file_identity"], report["file_size"], report["sha256"]
+            directory,
+            report["file_identity"],
+            report["file_size"],
+            report["sha256"],
+            recovery=recovery,
+            staging_name=report["staging_name"],
         ):
             return None
 
@@ -1098,16 +1103,19 @@ class Recorder:
             **counts,
         )
 
-    def prepare_report(self, handle, *, name, digest, staged, config_hash, provenance):
-        """Record the exact staged report and terminal measurements before its rename."""
+    def prepare_report(
+        self, handle, *, name, digest, staged, staging_name, config_hash, provenance
+    ):
+        """Durably record the exact staged report and terminal measurements."""
         step_id, step_started = handle
         current = time.monotonic()
-        with self.connect() as con:
+        with self.connect(durable=True) as con:
             con.execute(
                 """INSERT INTO report_publications (
                     job_id, run_id, step_id, revision, config_fingerprint, report_name,
-                    file_identity, file_size, sha256, provenance, step_duration_ms, run_duration_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    file_identity, file_size, sha256, provenance, step_duration_ms, run_duration_ms,
+                    staging_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     self.job_id,
                     self.run_id,
@@ -1121,7 +1129,19 @@ class Recorder:
                     json.dumps(provenance, allow_nan=False),
                     round((current - step_started) * 1000, 3),
                     (current - self.started) * 1000,
+                    staging_name,
                 ),
+            )
+
+    def has_report_intent(self, staging_name):
+        """Resolve staging ownership if prepare exits without reporting success."""
+        with self.connect() as con:
+            return (
+                con.execute(
+                    "SELECT 1 FROM report_publications WHERE job_id=? AND run_id=? AND staging_name=?",
+                    (self.job_id, self.run_id, staging_name),
+                ).fetchone()
+                is not None
             )
 
     def finish(self, status):

@@ -19,9 +19,12 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import re
+import sqlite3
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -30,7 +33,13 @@ from .artifacts import ArtifactReuseCache, Artifacts
 from .config import fingerprint
 from .contracts import AnalysisNote, Chunk, ExtractionResult, JobSnapshot
 from .errors import Cancelled, ProcessingError, WorkerStopping
-from .files import archive_report, atomic_json, atomic_text, file_hash
+from .files import (
+    archive_report,
+    atomic_json,
+    file_hash,
+    install_staged_report,
+    stage_report,
+)
 from .jobs import PREVIEW_FILE, SOURCE_FILE, JobStore, now
 from .model_client import ModelClient
 from .observability import event, log
@@ -232,8 +241,8 @@ class JobRun:
         if isinstance(exc, Cancelled):
             status, metrics = "cancelled", {"error_code": "cancelled"}
         elif self.report_prepared:
-            # A failed terminal transaction leaves the saving step and run open.
-            # Recovery can verify the exact published inode before completing it.
+            # Keep the saving step and attempt available for recovery of the
+            # exact staged or published inode.
             return
         elif isinstance(exc, WorkerStopping):
             status, metrics = "interrupted", {"stop_category": "interrupted"}
@@ -607,19 +616,35 @@ class JobRun:
         digest = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
         archive_report(self.directory, self.model.check_cancelled)
 
-        def prepare(staged):
-            self.model.check_cancelled()
-            self.recorder.prepare_report(
-                handle,
-                name=name,
-                digest=digest,
-                staged=staged,
-                config_hash=self.artifacts.config_hash,
-                provenance=self._provenance(),
-            )
-            self.report_prepared = True
-
-        atomic_text(self.directory / REPORT_FILE, report_text, before_replace=prepare)
+        with stage_report(self.directory, report_text) as (job, staging_name, staged):
+            try:
+                self.model.check_cancelled()
+                # Retain the file unless a failed prepare can be shown to have
+                # left no intent. An exception can arrive after the commit.
+                self.report_prepared = True
+                self.recorder.prepare_report(
+                    handle,
+                    name=name,
+                    digest=digest,
+                    staged=staged,
+                    staging_name=staging_name,
+                    config_hash=self.artifacts.config_hash,
+                    provenance=self._provenance(),
+                )
+            except BaseException:
+                if self.report_prepared:
+                    with suppress(sqlite3.Error):
+                        self.report_prepared = self.recorder.has_report_intent(
+                            staging_name
+                        )
+                raise
+            finally:
+                if not self.report_prepared:
+                    self._cleanup(
+                        "report_stage_discard",
+                        lambda: os.unlink(staging_name, dir_fd=job),
+                    )
+            install_staged_report(job, staging_name)
 
     # Helpers ------------------------------------------------------------------
 

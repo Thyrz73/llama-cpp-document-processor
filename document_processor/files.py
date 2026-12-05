@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import stat
 import tempfile
@@ -16,8 +17,14 @@ from typing import BinaryIO
 from .observability import current_job_id, event
 from .report_text import REPORT_FILE
 
+_REPORT_STAGE_PREFIX = f".{REPORT_FILE}."
+_REPORT_STAGE_NAME = re.compile(
+    rf"{re.escape(_REPORT_STAGE_PREFIX)}[0-9a-f]{{32}}\.tmp"
+)
+_UNVERIFIABLE_PATH = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO)
 
-def atomic_text(path, text, *, before_replace=None):
+
+def atomic_text(path, text):
     """Replace path with UTF-8 text atomically: readers never see a partial file.
 
     A private, exclusively created temporary in the destination directory is
@@ -29,9 +36,7 @@ def atomic_text(path, text, *, before_replace=None):
     stable during creation, replacement and cleanup. This does not protect
     against an actor who can concurrently rename those directories or entries.
     Replacement is atomic on the same filesystem, without a power-loss fsync
-    guarantee. A before_replace callback receives the closed temporary file's
-    stat result and can persist publication metadata before the rename.
-    I/O errors are logged, then raised.
+    guarantee. I/O errors are logged, then raised.
     """
     path = Path(path)
     try:
@@ -45,8 +50,6 @@ def atomic_text(path, text, *, before_replace=None):
         ) as tmp:
             tmp.write(text)
             tmp.close()
-            if before_replace is not None:
-                before_replace(os.stat(tmp.name, follow_symlinks=False))
             os.replace(tmp.name, path)
     except OSError as exc:
         event(
@@ -148,32 +151,150 @@ def report_file_identity(info: os.stat_result) -> str:
     return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}"
 
 
-def matches_report_publication(
-    directory: Path, identity: str, size: int, digest: str
-) -> bool:
-    """Check the exact renamed file and its bytes through an anchored descriptor."""
+@contextmanager
+def stage_report(
+    directory: Path, text: str
+) -> Iterator[tuple[int, str, os.stat_result]]:
+    """Yield the durable private file's job descriptor, basename and identity.
+
+    The configured data root and its ancestors are trusted and stable. The
+    caller owns the staged name once yielded and retains it for any committed
+    or unresolved publication intent.
+    """
     try:
         with (
-            _directory(directory.parent) as jobs,
+            _directory(directory.parent.parent.resolve()) as data,
+            _directory(directory.parent.name, data) as jobs,
             _directory(directory.name, jobs) as job,
-            _regular_file(job, REPORT_FILE) as report,
         ):
-            info = os.fstat(report.fileno())
-            return (
-                info.st_size == size
-                and report_file_identity(info) == identity
-                and _copy_digest(report, None, lambda: None) == digest
-                and report_file_identity(
-                    os.stat(REPORT_FILE, dir_fd=job, follow_symlinks=False)
-                )
-                == identity
+            # Upload may have just created the job directory and its jobs parent.
+            os.fsync(jobs)
+            os.fsync(data)
+            name = f"{_REPORT_STAGE_PREFIX}{secrets.token_hex(16)}.tmp"
+            descriptor = os.open(
+                name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=job,
             )
+            with ExitStack() as cleanup:
+                cleanup.callback(os.unlink, name, dir_fd=job)
+                try:
+                    with os.fdopen(
+                        descriptor, "w", encoding="utf-8", closefd=False
+                    ) as target:
+                        target.write(text)
+                        target.flush()
+                        os.fsync(descriptor)
+                        info = os.fstat(descriptor)
+                finally:
+                    os.close(descriptor)
+                # The staging name must also survive before SQLite can refer to it.
+                os.fsync(job)
+                cleanup.pop_all()
+            yield job, name, info
+    except OSError as exc:
+        event(
+            "artifact_write_failed",
+            logging.ERROR,
+            artifact=REPORT_FILE,
+            job_id=current_job_id(),
+            error_type=type(exc).__name__,
+        )
+        raise
+
+
+def install_staged_report(job: int, name: str) -> None:
+    """Replace the current report and persist the same-directory rename."""
+    os.replace(name, REPORT_FILE, src_dir_fd=job, dst_dir_fd=job)
+    os.fsync(job)
+
+
+def _matches_report_file(
+    job: int, name: str, identity: str, size: int, digest: str, *, sync=False
+) -> bool:
+    try:
+        with _regular_file(job, name) as report:
+            info = os.fstat(report.fileno())
+            if (
+                info.st_size != size
+                or report_file_identity(info) != identity
+                or _copy_digest(report, None, lambda: None) != digest
+            ):
+                return False
+            entry = os.stat(name, dir_fd=job, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(entry.st_mode)
+                or entry.st_nlink != 1
+                or entry.st_size != size
+                or report_file_identity(entry) != identity
+            ):
+                return False
+            if sync:
+                os.fsync(report.fileno())
+            return True
     except ValueError:
         return False
     except OSError as exc:
-        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO):
+        if exc.errno in _UNVERIFIABLE_PATH:
             return False
         raise
+
+
+def matches_report_publication(
+    directory: Path,
+    identity: str,
+    size: int,
+    digest: str,
+    *,
+    recovery: bool = False,
+    staging_name: str | None = None,
+) -> bool:
+    """Verify the current report or, during recovery, install its exact staged file.
+
+    The caller must validate the pending attempt and cancellation first. Once
+    its intent was committed, the archive, staging name and bytes were already
+    durable. Legacy intents have no staging name and require a file sync.
+    """
+    with ExitStack() as directories:
+        try:
+            jobs = directories.enter_context(_directory(directory.parent))
+            job = directories.enter_context(_directory(directory.name, jobs))
+        except OSError as exc:
+            if exc.errno in _UNVERIFIABLE_PATH:
+                return False
+            raise
+
+        legacy = staging_name is None
+        if _matches_report_file(
+            job, REPORT_FILE, identity, size, digest, sync=recovery and legacy
+        ):
+            if recovery:
+                os.fsync(job)
+                if legacy:
+                    os.fsync(jobs)
+                    with _directory(directory.parent.parent.resolve()) as data:
+                        os.fsync(data)
+            return True
+        if (
+            not recovery
+            or not isinstance(staging_name, str)
+            or not _REPORT_STAGE_NAME.fullmatch(staging_name)
+            or not _matches_report_file(job, staging_name, identity, size, digest)
+        ):
+            return False
+
+        # A previous regular report was archived before this intent. Refuse an
+        # unexpected link or special file, even when the new staging file matches.
+        try:
+            previous = os.stat(REPORT_FILE, dir_fd=job, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(previous.st_mode) or previous.st_nlink != 1:
+                return False
+        install_staged_report(job, staging_name)
+        return _matches_report_file(job, REPORT_FILE, identity, size, digest)
 
 
 def archive_report(directory: Path, check_cancelled: Callable[[], None]) -> None:
@@ -191,8 +312,9 @@ def archive_report(directory: Path, check_cancelled: Callable[[], None]) -> None
     The opened directories must remain application-owned: an actor able to move
     them outside storage or tamper with private temporary entries is out of scope.
     The caller's subsequent report publication also requires stable job parents.
-    No fsync/power-loss guarantee is added. A process crash may leave a private
-    temporary, including a second link to a completely published archive.
+    Sync file bytes before linking and the directories after publication. A
+    process crash may leave a private temporary, including a second link to a
+    completely published archive.
     """
     with (
         _directory(directory.parent) as jobs,
@@ -219,6 +341,8 @@ def archive_report(directory: Path, check_cancelled: Callable[[], None]) -> None
                 cleanup.callback(os.unlink, temporary, dir_fd=archive)
                 with os.fdopen(descriptor, "wb", closefd=False) as target:
                     digest = _copy_digest(source, target, check_cancelled)
+                    target.flush()
+                    os.fsync(descriptor)
                 check_cancelled()
                 name = digest + ".md"
                 try:
@@ -237,3 +361,6 @@ def archive_report(directory: Path, check_cancelled: Callable[[], None]) -> None
                             raise ValueError(
                                 "Existing archive digest mismatch."
                             ) from None
+                        os.fsync(existing.fileno())
+            os.fsync(archive)
+        os.fsync(job)

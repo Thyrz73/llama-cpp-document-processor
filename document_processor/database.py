@@ -17,7 +17,7 @@ one connection per thread (ThreadConnections).
 import logging
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 
 from .observability import event
@@ -77,6 +77,26 @@ def connect(path):
         con.close()
 
 
+def _raise_synchronous(con):
+    """Set the minimum durable policy before BEGIN and return the setting to restore."""
+    mode = con.execute("PRAGMA journal_mode").fetchone()[0]
+    previous = con.execute("PRAGMA synchronous").fetchone()[0]
+    if mode == "wal":
+        minimum = 2  # FULL
+    elif mode in ("delete", "truncate", "persist"):
+        # FULL alone may lose the last commit in DELETE mode. EXTRA syncs the
+        # directory after unlinking the rollback journal.
+        minimum = 3  # EXTRA
+    else:
+        raise sqlite3.OperationalError(
+            "Durable report publication needs a disk journal."
+        )
+    if previous >= minimum:
+        return None
+    con.execute(f"PRAGMA synchronous={minimum}")
+    return previous
+
+
 class ThreadConnections:
     """Give each thread its own connection to the database and keep it open between uses.
 
@@ -93,13 +113,14 @@ class ThreadConnections:
         self._local = threading.local()
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, durable=False):
         """Yield this thread's connection; commit on success, roll back on error.
 
         It works like connect(), except that the connection stays open. Blocks
         cannot be nested: the inner one would commit the work of the outer
         one. After a SQLite error the connection is closed and replaced at the
         next use, as every use of connect() starts from a fresh one.
+        A durable transaction raises synchronous only for that block.
         """
         local = self._local
         if getattr(local, "busy", False):
@@ -108,15 +129,35 @@ class ThreadConnections:
         if con is None:
             con = local.connection = _open(self.path)
         local.busy = True
+        previous_sync = None
         try:
+            if durable:
+                previous_sync = _raise_synchronous(con)
             with con:
                 yield con
         except sqlite3.Error:
             local.connection = None
-            con.close()
+            with suppress(sqlite3.Error):
+                con.close()
             raise
         finally:
-            local.busy = False
+            try:
+                if previous_sync is not None and local.connection is con:
+                    try:
+                        con.execute(f"PRAGMA synchronous={previous_sync}")
+                    except sqlite3.Error as exc:
+                        # Commit or rollback already ran. Retire this connection
+                        # without changing the outcome of that transaction.
+                        local.connection = None
+                        with suppress(sqlite3.Error):
+                            con.close()
+                        event(
+                            "sqlite_policy_restore_failed",
+                            logging.WARNING,
+                            error_type=type(exc).__name__,
+                        )
+            finally:
+                local.busy = False
 
     def close(self, *, checkpoint=True):
         """Close this thread's connection, optionally attempting a bounded checkpoint.
@@ -295,6 +336,11 @@ def _add_report_publications(con):
     )""")
 
 
+def _add_report_staging_name(con):
+    """Version 9: retain the exact private basename for recovery before rename."""
+    _add_columns(con, "report_publications", {"staging_name": "TEXT"})
+
+
 # Ordered (version, migration) pairs. Append only; never edit a released migration.
 MIGRATIONS = (
     (1, _create_jobs),
@@ -305,6 +351,7 @@ MIGRATIONS = (
     (6, _index_attempt_configuration_references),
     (7, _index_step_run_references),
     (8, _add_report_publications),
+    (9, _add_report_staging_name),
 )
 
 

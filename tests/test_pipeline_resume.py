@@ -591,7 +591,7 @@ class PipelineResumeTests(unittest.TestCase):
             self.assertEqual((response.status_code, response.data), (200, published))
         self.assertFalse((report.parent / "previous_reports").exists())
 
-    def test_crash_before_report_rename_rejects_a_byte_identical_previous_report(self):
+    def test_missing_stage_rejects_a_byte_identical_previous_report(self):
         self.settings = replace(self.settings, max_job_attempts=2)
         self.bind_application()
         self.create()
@@ -601,22 +601,24 @@ class PipelineResumeTests(unittest.TestCase):
         original_inode = path.stat().st_ino
         self.store.update_job(self.job_id, status="failed")
         self.retry()
-        replace_file = os.replace
 
-        def stop_before_rename(source, destination):
-            if destination == path:
-                self.assertEqual(Path(source).read_bytes(), previous)
-                raise PublicationCrash()
-            replace_file(source, destination)
+        def stop_before_rename(_job, name):
+            self.assertEqual(path.with_name(name).read_bytes(), previous)
+            raise PublicationCrash()
 
         with (
-            patch.object(files.os, "replace", side_effect=stop_before_rename),
+            patch.object(
+                pipeline, "install_staged_report", side_effect=stop_before_rename
+            ),
             self.assertRaises(PublicationCrash),
         ):
             self.execute()
         pending = self.assert_publication_pending()
         self.assertEqual(pending["sha256"], file_hash(path))
         self.assertEqual(path.stat().st_ino, original_inode)
+        staged = path.with_name(pending["staging_name"])
+        self.assertNotEqual(staged.stat().st_ino, original_inode)
+        staged.unlink()
         self.restart()
         self.assertIsNone(self.publication())
         attempt, steps = self.steps()
