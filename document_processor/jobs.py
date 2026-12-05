@@ -10,6 +10,7 @@ threads and the worker thread. Call close() when the process stops.
 import copy
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -24,10 +25,16 @@ from . import database
 from .config import fingerprint, increase_budgets, public_config
 from .contracts import ArtifactHistory, ConfigurationRevision, PublicJobConfig
 from .errors import Cancelled, ProcessingError
-from .files import matches_report_publication, report_file_identity, source_file_state
+from .files import (
+    is_report_staging_name,
+    matches_report_publication,
+    report_file_identity,
+    source_file_state,
+)
 from .observability import event
 from .previews import PreviewCache
 from .report_text import REPORT_FILE as REPORT_FILE
+from .reports import is_report_download_name
 
 # Files kept in each job directory. REPORT_FILE is re-exported for old callers;
 # report_text owns the historical name used by both jobs and artifacts.
@@ -107,12 +114,105 @@ class InvalidJobPath(LookupError):
     """The ID is not a server-generated job ID, or its directory is a symlink."""
 
 
-class _RecoverySourceRejected(Exception):
-    """The pending attempt is owned, but its source can no longer be verified."""
+def _finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("Nonfinite JSON number.")
+    return value
 
-    def __init__(self, report):
-        super().__init__("The report's pinned source could not be verified.")
+
+def _nonnegative_measurement(value: object) -> bool:
+    if type(value) is int:
+        return value >= 0
+    return type(value) is float and math.isfinite(value) and value >= 0
+
+
+def report_publication_metadata_error(report) -> str | None:
+    """Return the first invalid field without exposing its value or changing the record.
+
+    The completion transaction separately checks ownership and file identity.
+    Version 8 rows have no staging basename. Older provenance may omit counters.
+    """
+    if not is_job_id(report["job_id"]):
+        return "job_id"
+    for field in ("run_id", "step_id", "revision", "file_size"):
+        value = report[field]
+        minimum = 1 if field in ("run_id", "step_id") else 0
+        if type(value) is not int or not minimum <= value < 2**63:
+            return field
+    for field in ("config_fingerprint", "sha256"):
+        value = report[field]
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            return field
+    identity = report["file_identity"]
+    if not isinstance(identity, str) or not re.fullmatch(
+        r"[0-9]+:[0-9]+:-?[0-9]+", identity
+    ):
+        return "file_identity"
+    if not is_report_download_name(report["report_name"]):
+        return "report_name"
+    try:
+        staging_name = report["staging_name"]
+    except (IndexError, KeyError):
+        staging_name = None
+    if staging_name is not None and not is_report_staging_name(staging_name):
+        return "staging_name"
+    for field in ("step_duration_ms", "run_duration_ms"):
+        if not _nonnegative_measurement(report[field]):
+            return field
+
+    raw = report["provenance"]
+    if not isinstance(raw, str):
+        return "provenance"
+    try:
+        value = json.loads(
+            raw, parse_float=_finite_json_float, parse_constant=_finite_json_float
+        )
+    except (ValueError, RecursionError):
+        return "provenance"
+    if not isinstance(value, dict):
+        return "provenance"
+    for field in ("generation_calls", "tokenization_calls", "tokenization_cache_hits"):
+        if field in value and (type(value[field]) is not int or value[field] < 0):
+            return "provenance"
+    if "tokenization_ms" in value and not _nonnegative_measurement(
+        value["tokenization_ms"]
+    ):
+        return "provenance"
+    for field in ("context_tokens", "slots"):
+        measurement = value.get(field)
+        if measurement is not None and (
+            type(measurement) is not int or measurement <= 0
+        ):
+            return "provenance"
+    if "sampling" in value:
+        sampling = value["sampling"]
+        if not isinstance(sampling, dict) or any(
+            key in sampling and not _nonnegative_measurement(sampling[key])
+            for key in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty")
+        ):
+            return "provenance"
+    return None
+
+
+class _ReportPublicationRejected(Exception):
+    """The attempt owns the pending record, but cannot publish it successfully."""
+
+    def __init__(self, report, *, source_rejected=False):
+        super().__init__("The pending report could not be verified.")
         self.report = report
+        self.source_rejected = source_rejected
+
+
+def _log_invalid_publication(report, field: str) -> None:
+    job_id, run_id = report["job_id"], report["run_id"]
+    event(
+        "report_publication_metadata_rejected",
+        logging.WARNING,
+        job_id=job_id if is_job_id(job_id) else None,
+        attempt_id=run_id if type(run_id) is int and run_id > 0 else None,
+        field=field,
+    )
 
 
 class JobStore:
@@ -176,9 +276,9 @@ class JobStore:
                         recovery=True,
                         source=sources[job_id, run_id],
                     )
-                except _RecoverySourceRejected as exc:
+                except _ReportPublicationRejected as exc:
                     self._abandon_report(
-                        con, exc.report, "failed", source_rejected=True
+                        con, exc.report, "failed", source_rejected=exc.source_rejected
                     )
                     continue
                 except Cancelled:
@@ -607,9 +707,9 @@ class JobStore:
                     completed = self._complete_report(
                         con, job_id, run_id, recovery=True, source=source
                     )
-                except _RecoverySourceRejected as exc:
+                except _ReportPublicationRejected as exc:
                     self._abandon_report(
-                        con, exc.report, "failed", source_rejected=True
+                        con, exc.report, "failed", source_rejected=exc.source_rejected
                     )
                 else:
                     if completed is None:
@@ -621,6 +721,7 @@ class JobStore:
     def _abandon_report(self, con, report, status, *, source_rejected=False):
         """Close a cancelled or definitively unrecoverable intent without touching files."""
         cancelled = status == "cancelled"
+        invalid_field = report_publication_metadata_error(report)
         if cancelled:
             code, job_code, message = "cancelled", "cancelled", ""
         elif source_rejected:
@@ -628,29 +729,32 @@ class JobStore:
             message = "The source PDF could not be verified. Start a new analysis."
         else:
             code, job_code = "report_save_failed", "analysis_failed"
-            message = "The report could not be saved."
+            message = (
+                "The report's saved publication metadata is invalid."
+                if invalid_field is not None
+                else "The report could not be saved."
+            )
         job_id, run_id = report["job_id"], report["run_id"]
         finished = now()
-        metrics = json.dumps(
-            {
-                "error_code": code,
-                "duration_ms": report["step_duration_ms"],
-                "duration_source": "application",
-            }
-        )
+        metrics = {"error_code": code}
+        if invalid_field is None:
+            metrics.update(
+                duration_ms=report["step_duration_ms"], duration_source="application"
+            )
         con.execute(
             "UPDATE job_steps SET status=?, finished_at=?, metrics=? "
             "WHERE id=? AND job_id=? AND run_id=? AND status='running'",
-            (status, finished, metrics, report["step_id"], job_id, run_id),
+            (status, finished, json.dumps(metrics), report["step_id"], job_id, run_id),
         )
         con.execute(
-            "UPDATE job_runs SET status=?, finished_at=?, duration_ms=?, provenance=? "
+            "UPDATE job_runs SET status=?, finished_at=?, duration_ms=COALESCE(?,duration_ms), "
+            "provenance=COALESCE(?,provenance) "
             "WHERE id=? AND job_id=? AND status='running'",
             (
                 status,
                 finished,
-                report["run_duration_ms"],
-                report["provenance"],
+                report["run_duration_ms"] if invalid_field is None else None,
+                report["provenance"] if invalid_field is None else None,
                 run_id,
                 job_id,
             ),
@@ -675,6 +779,8 @@ class JobStore:
         ).rowcount
         if not job_updated == consumed == 1:
             raise RuntimeError("The unfinished publication could not be closed.")
+        if invalid_field is not None:
+            _log_invalid_publication(report, invalid_field)
 
     def _pending_report(self, con, job_id, run_id):
         return con.execute(
@@ -707,7 +813,11 @@ class JobStore:
         try:
             with self.connect() as con:
                 report = self._pending_report(con, job_id, run_id)
-                if report is None or report["cancel_requested"]:
+                if (
+                    report is None
+                    or report["cancel_requested"]
+                    or report_publication_metadata_error(report) is not None
+                ):
                     return None
                 config = self._publication_config(con, report)
             digest = config.get("source_hash") if isinstance(config, dict) else None
@@ -723,9 +833,22 @@ class JobStore:
         """Complete only the current attempt's exact report inside the write transaction."""
         report = self._pending_report(con, job_id, run_id)
         if report is None:
+            # Invalid identifiers may already have excluded the row from the
+            # ownership join. Diagnose them without touching an unowned attempt.
+            unowned = con.execute(
+                "SELECT * FROM report_publications WHERE job_id=? AND run_id=?",
+                (job_id, run_id),
+            ).fetchone()
+            if (
+                unowned is not None
+                and (field := report_publication_metadata_error(unowned)) is not None
+            ):
+                _log_invalid_publication(unowned, field)
             return None
         if report["cancel_requested"]:
             raise Cancelled()
+        if report_publication_metadata_error(report) is not None:
+            raise _ReportPublicationRejected(report)
         try:
             config = self._publication_config(con, report)
             directory = self.job_dir(job_id)
@@ -738,7 +861,7 @@ class JobStore:
             or report["config_fingerprint"] != source[0]
             or source_file_state(directory, SOURCE_FILE) != source[1]
         ):
-            raise _RecoverySourceRejected(report)
+            raise _ReportPublicationRejected(report, source_rejected=True)
         if not matches_report_publication(
             directory,
             report["file_identity"],
@@ -749,7 +872,7 @@ class JobStore:
         ):
             return None
         if recovery and source_file_state(directory, SOURCE_FILE) != source[1]:
-            raise _RecoverySourceRejected(report)
+            raise _ReportPublicationRejected(report, source_rejected=True)
 
         finished = now()
         step_metrics = {

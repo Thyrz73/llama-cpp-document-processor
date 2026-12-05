@@ -12,7 +12,7 @@ import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, TypeGuard
 
 from .observability import current_job_id, event
 from .report_text import REPORT_FILE
@@ -22,6 +22,10 @@ _REPORT_STAGE_NAME = re.compile(
     rf"{re.escape(_REPORT_STAGE_PREFIX)}[0-9a-f]{{32}}\.tmp"
 )
 _UNVERIFIABLE_PATH = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO)
+
+
+def is_report_staging_name(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and _REPORT_STAGE_NAME.fullmatch(value) is not None
 
 
 def atomic_text(path, text):
@@ -313,8 +317,7 @@ def matches_report_publication(
             return True
         if (
             not recovery
-            or not isinstance(staging_name, str)
-            or not _REPORT_STAGE_NAME.fullmatch(staging_name)
+            or not is_report_staging_name(staging_name)
             or not _matches_report_file(job, staging_name, identity, size, digest)
         ):
             return False

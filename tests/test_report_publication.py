@@ -95,6 +95,200 @@ class ReportPublicationTests(unittest.TestCase):
         self.addCleanup(trial.doCleanups)
         return trial
 
+    def test_startup_rejects_malformed_pending_metadata_before_success(self):
+        invalid = (
+            ("provenance", '{"private":"PRIVATE_INVALID_BODY"'),
+            ("provenance", '[{"valid":"JSON"}]'),
+            ("provenance", '{"extension":{"values":[NaN]}}'),
+            ("provenance", '{"extension":[-Infinity]}'),
+            ("provenance", '{"extension":{"value":1e999}}'),
+            ("provenance", '{"generation_calls":true}'),
+            ("provenance", '{"tokenization_ms":"3"}'),
+            ("provenance", '{"context_tokens":true}'),
+            ("provenance", '{"sampling":{"temperature":false}}'),
+            ("provenance", '{"sampling":[]}'),
+            ("run_duration_ms", "PRIVATE_INVALID_DURATION"),
+            ("run_duration_ms", float("inf")),
+            ("step_duration_ms", -1),
+            ("file_size", -1),
+            ("file_size", 1.5),
+            ("sha256", "not-a-digest"),
+            ("config_fingerprint", "not-a-fingerprint"),
+            ("file_identity", "8:3:not-a-timestamp"),
+            ("report_name", "../PRIVATE_INVALID_NAME.md"),
+            ("report_name", "x" * 98 + ".md"),
+            ("report_name", "private\r\nheader.md"),
+            ("staging_name", "../PRIVATE_INVALID_STAGE.tmp"),
+        )
+        for field, value in invalid:
+            with self.subTest(field=field, value=value):
+                self.assert_rejected_metadata(field, value)
+
+    def assert_rejected_metadata(self, field, value):
+        trial = self.new_job()
+        # Also validate records whose report has already been installed.
+        with (
+            patch.object(
+                trial.store, "complete_report", side_effect=resume.PublicationCrash
+            ),
+            self.assertRaises(resume.PublicationCrash),
+        ):
+            trial.execute()
+        pending = trial.assert_publication_pending()
+        report = report_path(trial)
+        installed = report.read_bytes()
+        run_before, _ = trial.steps()
+        with trial.store.connect() as con:
+            con.execute(f"UPDATE report_publications SET {field}=?", (value,))
+            con.execute("""CREATE TRIGGER forbid_success BEFORE UPDATE OF status ON jobs
+                WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT, 'unexpected success'); END""")
+        with self.assertLogs("document-processor", level="WARNING") as logs:
+            trial.restart()
+        output = "\n".join(logs.output)
+        self.assertIn("report_publication_metadata_rejected", output)
+        self.assertIn(f'field="{field}"', output)
+        self.assertNotIn("PRIVATE_", output)
+        self.assertEqual(trial.store.get_job(trial.job_id)["status"], "failed")
+        self.assertIsNone(trial.publication())
+        self.assertIsNone(trial.store.claim_next_job())
+        self.assertEqual(report.read_bytes(), installed)
+        trial.assert_report_status(409)
+        url = f"/api/jobs/{trial.job_id}/metrics"
+        response = trial.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        run = response.json["runs"][0]
+        saving = next(
+            row for row in response.json["steps"] if row["id"] == pending["step_id"]
+        )
+        self.assertEqual((run["status"], saving["status"]), ("failed", "failed"))
+        self.assertEqual(run["provenance"], run_before["provenance"])
+        self.assertEqual(run["duration_ms"], run_before["duration_ms"])
+        self.assertNotIn("duration_ms", saving["metrics"])
+        self.assertNotIn("PRIVATE_", response.get_data(as_text=True))
+        trial.restart()
+        self.assertEqual(trial.client.get(url).json, response.json)
+        trial.assert_report_status(409)
+
+    def test_metadata_validator_rejects_invalid_identifiers_and_boolean_measurements(
+        self,
+    ):
+        trial = self.new_job()
+        record = dict(pending_before_rename(trial))
+        self.assertIsNone(jobs.report_publication_metadata_error(record))
+        for field, value in (
+            ("job_id", "bad-job"),
+            ("run_id", 0),
+            ("step_id", True),
+            ("revision", -1),
+            ("file_size", False),
+            ("step_duration_ms", True),
+            ("run_duration_ms", "3"),
+            ("provenance", b"{}"),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assertEqual(
+                    jobs.report_publication_metadata_error({**record, field: value}),
+                    field,
+                )
+        del record["staging_name"]
+        self.assertIsNone(jobs.report_publication_metadata_error(record))
+
+    def test_startup_diagnoses_a_malformed_revision_excluded_by_the_ownership_join(
+        self,
+    ):
+        trial = self.new_job()
+        pending_before_rename(trial)
+        with trial.store.connect() as con:
+            con.execute("UPDATE report_publications SET revision=1.5")
+        with self.assertLogs("document-processor", level="WARNING") as logs:
+            trial.restart()
+        self.assertIn('field="revision"', "\n".join(logs.output))
+        self.assertIsNone(trial.publication())
+        self.assertEqual(trial.steps()[0]["status"], "interrupted")
+        trial.assert_report_status(409)
+
+    def test_valid_extensible_provenance_and_portable_name_survive_recovery(self):
+        trial = self.new_job()
+        pending = pending_before_rename(trial)
+        provenance = {
+            **json.loads(pending["provenance"]),
+            "future_measurements": {"samples": [0, -0.5, None, {"enabled": True}]},
+        }
+        name = "A" * 89 + "_rapport.md"
+        with trial.store.connect() as con:
+            con.execute(
+                "UPDATE report_publications SET provenance=?, report_name=?",
+                (json.dumps(provenance), name),
+            )
+        trial.restart()
+        trial.assert_done()
+        response = trial.client.get(f"/api/jobs/{trial.job_id}/metrics")
+        self.assertEqual(response.status_code, 200)
+        run = response.json["runs"][0]
+        self.assertEqual(
+            (run["id"], run["provenance"], run["duration_ms"]),
+            (pending["run_id"], provenance, pending["run_duration_ms"]),
+        )
+        with trial.client.get(f"/api/jobs/{trial.job_id}/report") as downloaded:
+            self.assertEqual(downloaded.status_code, 200)
+            self.assertIn(name, downloaded.headers["Content-Disposition"])
+
+    def test_worker_closes_invalid_metadata_even_if_publication_was_cancelled(self):
+        trial = self.new_job()
+        complete = trial.store.complete_report
+
+        def cancel_with_invalid_metadata(job_id, run_id):
+            with trial.store.connect() as con:
+                con.execute(
+                    "UPDATE report_publications SET provenance='{' WHERE job_id=?",
+                    (job_id,),
+                )
+            response = trial.client.post(f"/api/jobs/{job_id}/cancel")
+            self.assertEqual(response.status_code, 202)
+            complete(job_id, run_id)
+
+        with patch.object(
+            trial.store, "complete_report", side_effect=cancel_with_invalid_metadata
+        ):
+            self.assertIsInstance(trial.execute_observing_error(), resume.Cancelled)
+        self.assertIsNone(trial.publication())
+        trial.assert_report_status(409)
+        response = trial.client.get(f"/api/jobs/{trial.job_id}/metrics")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["runs"][0]["status"], "cancelled")
+
+    def test_worker_rejects_invalid_duration_before_committing_or_logging_success(self):
+        trial = self.new_job()
+        complete = trial.store.complete_report
+
+        def finish_with_invalid_duration(job_id, run_id):
+            with trial.store.connect() as con:
+                con.execute(
+                    "UPDATE report_publications SET run_duration_ms='not a duration'"
+                )
+                con.execute("""CREATE TRIGGER forbid_success BEFORE UPDATE OF status ON job_runs
+                    WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT, 'unexpected success'); END""")
+            complete(job_id, run_id)
+
+        with (
+            patch.object(
+                trial.store, "complete_report", side_effect=finish_with_invalid_duration
+            ),
+            self.assertLogs("document-processor", level="INFO") as logs,
+        ):
+            self.assertIsInstance(
+                trial.execute_observing_error(), jobs._ReportPublicationRejected
+            )
+        output = "\n".join(logs.output)
+        self.assertIn('field="run_duration_ms"', output)
+        self.assertNotIn("report_saved", output)
+        self.assertNotIn("not a duration", output)
+        self.assertIsNone(trial.publication())
+        trial.assert_report_status(409)
+        response = trial.client.get(f"/api/jobs/{trial.job_id}/metrics")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["runs"][0]["status"], "failed")
+
     def set_pinned_source_hash(self, trial, digest):
         snapshot = {**trial.original, "source_hash": digest}
         checksum = fingerprint(snapshot)
@@ -921,7 +1115,7 @@ class ReportPublicationTests(unittest.TestCase):
         self.assertEqual(report.lstat().st_ino, original_entry)
         self.assertEqual(report.read_bytes(), OLD)
         self.assertIsNone(trial.publication())
-        outcome = "cancelled" if invalid == "cancelled" else "queued"
+        outcome = {"cancelled": "cancelled", "path": "failed"}.get(invalid, "queued")
         self.assertEqual(trial.store.get_job(trial.job_id)["status"], outcome)
         trial.assert_report_status(409)
 
@@ -1007,6 +1201,9 @@ class ReportPublicationTests(unittest.TestCase):
                 )
                 self.assertEqual(trial.steps()[0]["status"], expected[1])
                 trial.assert_report_status(expected[2])
+                metrics = trial.client.get(f"/api/jobs/{trial.job_id}/metrics")
+                self.assertEqual(metrics.status_code, 200)
+                self.assertEqual(metrics.json["runs"][0]["provenance"], {})
                 self.assertEqual(report.read_bytes(), expected[3])
                 self.assertEqual(report.with_name(name).exists(), not published)
                 self.assertEqual(trial.store.attempt_count(trial.job_id), 1)

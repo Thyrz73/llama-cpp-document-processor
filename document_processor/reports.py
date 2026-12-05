@@ -8,6 +8,17 @@ from markdown_it import MarkdownIt
 
 PREVIEW_MAX_BYTES = 1024 * 1024
 TITLE_SCAN_CHARS = 65536
+DOWNLOAD_NAME_LIMIT = 100
+REPORT_NAME_SUFFIX = "_rapport.md"
+
+
+def is_report_download_name(value: object) -> bool:
+    """Accept portable Markdown basenames, including older safe download names."""
+    return (
+        isinstance(value, str)
+        and len(value) <= DOWNLOAD_NAME_LIMIT
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*\.md", value) is not None
+    )
 
 
 def portable_stem(text):
@@ -102,7 +113,8 @@ def report_filename(markdown, original_filename):
         break
     stem = chosen or portable_stem(original_stem) or "document"
     stem = re.sub(r"(?i)_rapport$", "", stem) or "document"
-    return stem[:89].rstrip("_-") + "_rapport.md"
+    limit = DOWNLOAD_NAME_LIMIT - len(REPORT_NAME_SUFFIX)
+    return stem[:limit].rstrip("_-") + REPORT_NAME_SUFFIX
 
 
 class _SafeLinkMarkdown(MarkdownIt):
