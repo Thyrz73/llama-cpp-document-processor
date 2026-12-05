@@ -164,19 +164,7 @@ def _publication_state(con, data, pending):
     report = JobStore._pending_report(con, job_id, pending["run_id"])
     if report is None:
         return None
-    revision = report["revision"]
-    # Revision zero means both references are absent, even if a damaged pin
-    # points at a different job and is excluded by the ownership join.
-    if (
-        revision == 0
-        and con.execute(
-            "SELECT EXISTS(SELECT 1 FROM job_config_selections WHERE job_id=?) "
-            "OR EXISTS(SELECT 1 FROM job_run_config_revisions WHERE run_id=?)",
-            (job_id, report["run_id"]),
-        ).fetchone()[0]
-    ):
-        return None
-    snapshot = JobStore._config_row(con, job_id, revision)
+    snapshot = JobStore._config_row(con, job_id, report["revision"])
     if snapshot is None or snapshot["fingerprint"] != report["config_fingerprint"]:
         return None
     source_hash = _snapshot_config(snapshot).get("source_hash")

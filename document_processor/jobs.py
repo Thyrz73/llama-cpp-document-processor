@@ -819,6 +819,7 @@ class JobStore:
     @staticmethod
     def _pending_report(con, job_id, run_id):
         """Read an intent only while the job, attempt, step and revision still own it."""
+        # Find the pin by run before testing its ownership or absence.
         return con.execute(
             """SELECT p.*, j.cancel_requested
             FROM report_publications p
@@ -828,11 +829,15 @@ class JobStore:
             JOIN job_steps s ON s.id=p.step_id AND s.run_id=p.run_id AND s.job_id=p.job_id
                 AND s.stage='saving' AND s.step_key='report'
                 AND s.status='running' AND s.finished_at IS NULL
-            LEFT JOIN job_run_config_revisions pin ON pin.run_id=r.id AND pin.job_id=p.job_id
+            LEFT JOIN job_run_config_revisions pin ON pin.run_id=r.id
             LEFT JOIN job_config_selections sel ON sel.job_id=p.job_id
             WHERE p.job_id=? AND p.run_id=?
                 AND p.run_id=(SELECT MAX(id) FROM job_runs WHERE job_id=p.job_id)
-                AND p.revision=COALESCE(pin.revision, 0) AND p.revision=COALESCE(sel.revision, 0)
+                AND (
+                    (p.revision=0 AND pin.run_id IS NULL AND sel.job_id IS NULL)
+                    OR (p.revision>0 AND pin.job_id=p.job_id
+                        AND pin.revision=p.revision AND sel.revision=p.revision)
+                )
                 AND NOT EXISTS (SELECT 1 FROM job_steps
                     WHERE run_id=p.run_id AND id<>p.step_id AND status NOT IN ('done','reused'))""",
             (job_id, run_id),

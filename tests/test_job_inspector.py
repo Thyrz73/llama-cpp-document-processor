@@ -497,17 +497,48 @@ class InspectorTests(unittest.TestCase):
                 self.assertGreater(result["integrity_errors"], 0)
                 self.corrupt_sql(damage, (restore,))
 
-    def test_original_revision_does_not_hide_an_attempt_pin_for_another_job(self):
+    def test_original_revision_requires_both_references_to_be_absent(self):
         self.prepare_publication(revision=0)
-        self.assert_publications(self.inspect(), staged=1, recoverable=1)
+        result = self.inspect()
+        self.assert_publications(result, staged=1, recoverable=1)
+        self.assertEqual(result["integrity_errors"], 0)
+        for owner in ("a" * 32, self.identifier):
+            with self.subTest(pin_owner=owner):
+                self.corrupt_sql(
+                    "INSERT INTO job_run_config_revisions(run_id,job_id,revision) "
+                    "SELECT run_id,?,1 FROM report_publications",
+                    (owner,),
+                )
+                result = self.inspect()
+                self.assert_publications(result, invalid=1)
+                self.assertGreater(result["integrity_errors"], 0)
+                self.corrupt_sql(
+                    "DELETE FROM job_run_config_revisions "
+                    "WHERE run_id=(SELECT run_id FROM report_publications)"
+                )
         self.corrupt_sql(
-            "INSERT INTO job_run_config_revisions(run_id,job_id,revision) "
-            "SELECT run_id,?,1 FROM report_publications",
+            "INSERT INTO job_config_selections VALUES (?, 1)", (self.identifier,)
+        )
+        self.assert_publications(self.inspect(), invalid=1)
+
+    def test_positive_revision_requires_its_own_attempt_pin(self):
+        self.prepare_publication()
+        result = self.inspect()
+        self.assert_publications(result, staged=1, recoverable=1)
+        self.assertEqual(result["integrity_errors"], 0)
+        self.corrupt_sql(
+            "UPDATE job_run_config_revisions SET job_id=? "
+            "WHERE run_id=(SELECT run_id FROM report_publications)",
             ("a" * 32,),
         )
         result = self.inspect()
         self.assert_publications(result, invalid=1)
         self.assertGreater(result["integrity_errors"], 0)
+        self.corrupt_sql(
+            "DELETE FROM job_run_config_revisions "
+            "WHERE run_id=(SELECT run_id FROM report_publications)"
+        )
+        self.assert_publications(self.inspect(), invalid=1)
 
     def test_unsafe_staging_files_and_destination_are_rejected(self):
         staged = self.prepare_publication()

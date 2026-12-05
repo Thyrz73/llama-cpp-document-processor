@@ -95,6 +95,228 @@ class ReportPublicationTests(unittest.TestCase):
         self.addCleanup(trial.doCleanups)
         return trial
 
+    def test_startup_enforces_publication_revision_ownership(self):
+        for revision, damage in (
+            (0, None),
+            (0, "foreign pin"),
+            (0, "extra pin"),
+            (0, "extra selection"),
+            (1, None),
+            (1, "missing pin"),
+            (1, "wrong pin revision"),
+            (1, "foreign pin"),
+            (1, "wrong selected revision"),
+        ):
+            with self.subTest(revision=revision, damage=damage):
+                self.assert_revision_ownership("startup", revision, damage)
+
+    def test_worker_enforces_publication_revision_ownership_after_rename_error(self):
+        for revision, damage in ((0, None), (0, "foreign pin"), (1, None)):
+            with self.subTest(revision=revision, damage=damage):
+                self.assert_revision_ownership("worker", revision, damage)
+
+    def test_terminal_completion_enforces_publication_revision_ownership(self):
+        for revision, damage in ((0, None), (0, "foreign pin"), (1, None)):
+            with self.subTest(revision=revision, damage=damage):
+                self.assert_revision_ownership("terminal", revision, damage)
+
+    def assert_revision_ownership(self, entry_point, revision, damage):
+        trial = self.new_job()
+        job_id = trial.job_id
+        if revision:
+            trial.store.update_job(job_id, status="failed")
+            trial.resume(final_tokens=512)
+        alternate = trial.store.save_config_revision(
+            job_id, {**trial.original, "final_tokens": 1024}
+        )
+        report = report_path(trial)
+        report.write_bytes(OLD)
+        archive = report.parent / "previous_reports" / ARCHIVE_NAME
+
+        other = "a" * 32
+        other_dir = trial.store.job_dir(other)
+        other_dir.mkdir()
+        (other_dir / SOURCE_FILE).write_bytes(
+            (report.parent / SOURCE_FILE).read_bytes()
+        )
+        (other_dir / REPORT_FILE).write_bytes(b"# Unrelated report\n")
+        trial.store.create_job(other, "other.pdf", "Analyze", 1, trial.original)
+        other_revision = trial.store.save_config_revision(
+            other, {**trial.original, "final_tokens": 768}
+        )
+        trial.store.update_job(other, status="done")
+
+        def contents(file):
+            return file.read_bytes(), file.stat().st_ino
+
+        def preserved_rows():
+            with trial.store.connect() as con:
+                return (
+                    con.execute("SELECT * FROM jobs WHERE id=?", (other,)).fetchone(),
+                    con.execute(
+                        "SELECT id, job_id FROM job_runs ORDER BY id"
+                    ).fetchall(),
+                    *(
+                        con.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
+                        for table in (
+                            "job_configs",
+                            "job_config_revisions",
+                            "job_config_selections",
+                            "job_run_config_revisions",
+                        )
+                    ),
+                )
+
+        def record_pending():
+            pending = trial.assert_publication_pending()
+            self.assertEqual(pending["revision"], revision)
+            self.assertEqual(
+                trial.store.attempt_count(job_id), trial.original["max_attempts"]
+            )
+            with trial.store.connect() as con:
+                self.assertEqual(con.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.damage_revision_references(
+                trial, pending, damage, alternate, other, other_revision
+            )
+            staged = report.with_name(pending["staging_name"])
+            before.update(
+                calls=list(trial.calls),
+                models=list(trial.models),
+                rows=preserved_rows(),
+                other_files={file: contents(file) for file in other_dir.iterdir()},
+                archive=contents(archive),
+                report=contents(report),
+                published=contents(report if entry_point == "terminal" else staged),
+                staged=staged,
+                run_id=pending["run_id"],
+            )
+
+        before = {}
+        if entry_point == "worker":
+            error = OSError(errno.ENOSPC, "failed rename")
+
+            def fail_rename(_job, _name):
+                record_pending()
+                raise error
+
+            with (
+                patch.object(
+                    pipeline, "install_staged_report", side_effect=fail_rename
+                ),
+                self.assertLogs("document-processor", level="ERROR"),
+            ):
+                self.assertIs(trial.execute_observing_error(), error)
+        elif entry_point == "startup":
+            pending_before_rename(trial)
+            record_pending()
+            trial.restart()
+        else:
+            with (
+                patch.object(
+                    trial.store, "complete_report", side_effect=resume.PublicationCrash
+                ),
+                self.assertRaises(resume.PublicationCrash),
+            ):
+                trial.execute()
+            record_pending()
+            if damage is None:
+                trial.store.complete_report(job_id, before["run_id"])
+            else:
+                with self.assertRaisesRegex(
+                    RuntimeError, "published report could not be verified"
+                ):
+                    trial.store.complete_report(job_id, before["run_id"])
+                trial.assert_publication_pending()
+                trial.restart()
+
+        self.assertIsNone(trial.publication())
+        attempt, steps = trial.steps()
+        self.assertEqual(attempt["id"], before["run_id"])
+        if damage is None:
+            trial.assert_done()
+            trial.assert_report_status(200)
+            self.assertEqual(contents(report), before["published"])
+            self.assertFalse(before["staged"].exists())
+            with trial.store.connect() as con:
+                self.assertEqual(con.execute("PRAGMA foreign_key_check").fetchall(), [])
+        else:
+            job_status, attempt_status = (
+                ("failed", "failed")
+                if entry_point == "worker"
+                else ("queued", "interrupted")
+            )
+            self.assertEqual(trial.store.get_job(job_id)["status"], job_status)
+            self.assertEqual(attempt["status"], attempt_status)
+            self.assertEqual(steps["report"]["status"], attempt_status)
+            trial.assert_report_status(409)
+            if entry_point != "terminal":
+                self.assertEqual(contents(before["staged"]), before["published"])
+            self.assertEqual(contents(report), before["report"])
+
+        state = trial.store.get_job(job_id), trial.store.metrics(job_id)
+        trial.restart()
+        self.assertEqual(
+            (trial.store.get_job(job_id), trial.store.metrics(job_id)), state
+        )
+        if damage is not None:
+            trial.assert_report_status(409)
+            if entry_point != "worker":
+                self.assertEqual(trial.execute(), [])
+                self.assertEqual(
+                    trial.store.get_job(job_id)["error_code"], "retry_limit"
+                )
+                trial.assert_report_status(409)
+        self.assertEqual(
+            (trial.calls, trial.models), (before["calls"], before["models"])
+        )
+        self.assertEqual(preserved_rows(), before["rows"])
+        self.assertEqual(
+            {file: contents(file) for file in other_dir.iterdir()},
+            before["other_files"],
+        )
+        self.assertEqual(contents(archive), before["archive"])
+        self.assertEqual(archive.read_bytes(), OLD)
+
+    def damage_revision_references(
+        self, trial, pending, damage, alternate, other, other_revision
+    ):
+        if damage is None:
+            return
+        job_id, run_id = pending["job_id"], pending["run_id"]
+        if damage == "foreign pin":
+            # Only the disposable connection bypasses the composite run owner FK.
+            with closing(sqlite3.connect(trial.store.db_path)) as con, con:
+                con.execute("PRAGMA foreign_keys=OFF")
+                con.execute(
+                    "INSERT OR REPLACE INTO job_run_config_revisions VALUES (?, ?, ?)",
+                    (run_id, other, other_revision),
+                )
+            return
+        sql, params = {
+            "extra pin": (
+                "INSERT INTO job_run_config_revisions VALUES (?, ?, ?)",
+                (run_id, job_id, alternate),
+            ),
+            "extra selection": (
+                "INSERT INTO job_config_selections VALUES (?, ?)",
+                (job_id, alternate),
+            ),
+            "missing pin": (
+                "DELETE FROM job_run_config_revisions WHERE run_id=?",
+                (run_id,),
+            ),
+            "wrong pin revision": (
+                "UPDATE job_run_config_revisions SET revision=? WHERE run_id=?",
+                (alternate, run_id),
+            ),
+            "wrong selected revision": (
+                "UPDATE job_config_selections SET revision=? WHERE job_id=?",
+                (alternate, job_id),
+            ),
+        }[damage]
+        with trial.store.connect() as con:
+            con.execute(sql, params)
+
     def test_startup_rejects_malformed_pending_metadata_before_success(self):
         invalid = (
             ("provenance", '{"private":"PRIVATE_INVALID_BODY"'),
