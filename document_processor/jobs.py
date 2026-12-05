@@ -24,7 +24,7 @@ from . import database
 from .config import fingerprint, increase_budgets, public_config
 from .contracts import ArtifactHistory, ConfigurationRevision, PublicJobConfig
 from .errors import Cancelled, ProcessingError
-from .files import matches_report_publication, report_file_identity
+from .files import matches_report_publication, report_file_identity, source_file_state
 from .observability import event
 from .previews import PreviewCache
 from .report_text import REPORT_FILE as REPORT_FILE
@@ -107,6 +107,14 @@ class InvalidJobPath(LookupError):
     """The ID is not a server-generated job ID, or its directory is a symlink."""
 
 
+class _RecoverySourceRejected(Exception):
+    """The pending attempt is owned, but its source can no longer be verified."""
+
+    def __init__(self, report):
+        super().__init__("The report's pinned source could not be verified.")
+        self.report = report
+
+
 class JobStore:
     """Read and write jobs, their configuration snapshots and their files."""
 
@@ -144,15 +152,35 @@ class JobStore:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         event("workspace_ready", status="available")
         database.initialize(self.db_path)
+        pending_query = "SELECT job_id, run_id FROM report_publications"
+        with self.connect() as con:
+            pending = [tuple(row) for row in con.execute(pending_query)]
+        sources = {
+            (job_id, run_id): self._verify_recovery_source(job_id, run_id)
+            for job_id, run_id in pending
+        }
         recovered_reports = []
         with self.connect(durable=True) as con:
             con.execute("BEGIN IMMEDIATE")
-            pending = con.execute(
-                "SELECT job_id, run_id FROM report_publications"
-            ).fetchall()
-            for job_id, run_id in pending:
+            current = [tuple(row) for row in con.execute(pending_query)]
+            if any(key not in sources for key in current):
+                raise RuntimeError(
+                    "A new report publication appeared during startup recovery."
+                )
+            for job_id, run_id in current:
                 try:
-                    report = self._complete_report(con, job_id, run_id, recovery=True)
+                    report = self._complete_report(
+                        con,
+                        job_id,
+                        run_id,
+                        recovery=True,
+                        source=sources[job_id, run_id],
+                    )
+                except _RecoverySourceRejected as exc:
+                    self._abandon_report(
+                        con, exc.report, "failed", source_rejected=True
+                    )
+                    continue
                 except Cancelled:
                     report = None
                 if report is None:
@@ -551,6 +579,10 @@ class JobStore:
             or report["run_id"] is None
         ):
             return report is not None and report["job_status"] == "done"
+        run_id = report["run_id"]
+        source = None
+        if not (cancelled or defer or report["cancel_requested"]):
+            source = self._verify_recovery_source(job_id, run_id)
         completed = None
         with self.connect(durable=True) as con:
             con.execute("BEGIN IMMEDIATE")
@@ -561,6 +593,8 @@ class JobStore:
                 or report["run_id"] is None
             ):
                 return report is not None and report["job_status"] == "done"
+            if report["run_id"] != run_id:
+                return False
             if cancelled or report["cancel_requested"]:
                 self._abandon_report(con, report, "cancelled")
             elif defer:
@@ -569,19 +603,32 @@ class JobStore:
                     (REPORT_RECOVERY_REQUIRED, utcnow(), job_id),
                 )
             else:
-                completed = self._complete_report(
-                    con, job_id, report["run_id"], recovery=True
-                )
-                if completed is None:
-                    self._abandon_report(con, report, "failed")
+                try:
+                    completed = self._complete_report(
+                        con, job_id, run_id, recovery=True, source=source
+                    )
+                except _RecoverySourceRejected as exc:
+                    self._abandon_report(
+                        con, exc.report, "failed", source_rejected=True
+                    )
+                else:
+                    if completed is None:
+                        self._abandon_report(con, report, "failed")
         if completed is not None:
             self._log_report_completion(completed)
         return True
 
-    def _abandon_report(self, con, report, status):
+    def _abandon_report(self, con, report, status, *, source_rejected=False):
         """Close a cancelled or definitively unrecoverable intent without touching files."""
         cancelled = status == "cancelled"
-        code = "cancelled" if cancelled else "report_save_failed"
+        if cancelled:
+            code, job_code, message = "cancelled", "cancelled", ""
+        elif source_rejected:
+            code = job_code = "source_changed"
+            message = "The source PDF could not be verified. Start a new analysis."
+        else:
+            code, job_code = "report_save_failed", "analysis_failed"
+            message = "The report could not be saved."
         job_id, run_id = report["job_id"], report["run_id"]
         finished = now()
         metrics = json.dumps(
@@ -615,8 +662,8 @@ class JobStore:
                 status,
                 status,
                 "Cancelled" if cancelled else "Error",
-                "" if cancelled else "The report could not be saved.",
-                "cancelled" if cancelled else "analysis_failed",
+                message,
+                job_code,
                 int(cancelled),
                 utcnow(),
                 job_id,
@@ -629,9 +676,8 @@ class JobStore:
         if not job_updated == consumed == 1:
             raise RuntimeError("The unfinished publication could not be closed.")
 
-    def _complete_report(self, con, job_id, run_id, *, recovery=False):
-        """Complete only the current attempt's exact report inside the write transaction."""
-        report = con.execute(
+    def _pending_report(self, con, job_id, run_id):
+        return con.execute(
             """SELECT p.*, j.cancel_requested
             FROM report_publications p
             JOIN jobs j ON j.id=p.job_id AND j.status='running'
@@ -649,18 +695,50 @@ class JobStore:
                     WHERE run_id=p.run_id AND id<>p.step_id AND status NOT IN ('done','reused'))""",
             (job_id, run_id),
         ).fetchone()
+
+    def _publication_config(self, con, report):
+        config = self._config_row(con, report["job_id"], report["revision"])
+        if config is not None and config["fingerprint"] == report["config_fingerprint"]:
+            return self._decode_config(config)
+        return None
+
+    def _verify_recovery_source(self, job_id, run_id):
+        """Hash the source outside the write transaction against the attempt's snapshot."""
+        try:
+            with self.connect() as con:
+                report = self._pending_report(con, job_id, run_id)
+                if report is None or report["cancel_requested"]:
+                    return None
+                config = self._publication_config(con, report)
+            digest = config.get("source_hash") if isinstance(config, dict) else None
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                return None
+            directory = self.job_dir(job_id)
+        except (LookupError, ProcessingError):
+            return None
+        state = source_file_state(directory, SOURCE_FILE, digest=digest)
+        return (report["config_fingerprint"], state) if state is not None else None
+
+    def _complete_report(self, con, job_id, run_id, *, recovery=False, source=None):
+        """Complete only the current attempt's exact report inside the write transaction."""
+        report = self._pending_report(con, job_id, run_id)
         if report is None:
             return None
         if report["cancel_requested"]:
             raise Cancelled()
         try:
-            config = self._config_row(con, job_id, report["revision"])
-            if config is None or config["fingerprint"] != report["config_fingerprint"]:
-                return None
-            self._decode_config(config)
+            config = self._publication_config(con, report)
             directory = self.job_dir(job_id)
         except (LookupError, ProcessingError):
             return None
+        if config is None:
+            return None
+        if recovery and (
+            source is None
+            or report["config_fingerprint"] != source[0]
+            or source_file_state(directory, SOURCE_FILE) != source[1]
+        ):
+            raise _RecoverySourceRejected(report)
         if not matches_report_publication(
             directory,
             report["file_identity"],
@@ -670,6 +748,8 @@ class JobStore:
             staging_name=report["staging_name"],
         ):
             return None
+        if recovery and source_file_state(directory, SOURCE_FILE) != source[1]:
+            raise _RecoverySourceRejected(report)
 
         finished = now()
         step_metrics = {

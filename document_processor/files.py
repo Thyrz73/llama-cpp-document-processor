@@ -112,7 +112,10 @@ def _regular_file(
 
 
 def _file_state(stream: BinaryIO) -> tuple[int, ...]:
-    info = os.fstat(stream.fileno())
+    return _stat_state(os.fstat(stream.fileno()))
+
+
+def _stat_state(info: os.stat_result) -> tuple[int, ...]:
     return (
         info.st_dev,
         info.st_ino,
@@ -144,6 +147,38 @@ def _copy_digest(
     if source.read(1) or before != _file_state(source):
         raise ValueError("Report changed during archiving.")
     return digest.hexdigest()
+
+
+def source_file_state(
+    directory: Path, name: str, *, digest: str | None = None
+) -> tuple[int, ...] | None:
+    """Check the named source, optionally hashing it, and return its file state.
+
+    The application owns the job directories and does not replace sources
+    during a job. Bind the verified descriptor to the current directory entry
+    so a file opened before a substitution cannot authorize recovery.
+    """
+    try:
+        with (
+            _directory(directory.parent) as jobs,
+            _directory(directory.name, jobs) as job,
+            _regular_file(job, name) as source,
+        ):
+            state = _file_state(source)
+            if (
+                digest is not None
+                and _copy_digest(source, None, lambda: None) != digest
+            ):
+                return None
+            entry = os.stat(name, dir_fd=job, follow_symlinks=False)
+            if stat.S_ISREG(entry.st_mode) and _stat_state(entry) == state:
+                return state
+    except ValueError:
+        return None
+    except OSError as exc:
+        if exc.errno not in _UNVERIFIABLE_PATH:
+            raise
+    return None
 
 
 def report_file_identity(info: os.stat_result) -> str:

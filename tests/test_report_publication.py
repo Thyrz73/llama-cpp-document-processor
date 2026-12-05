@@ -10,15 +10,22 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_pipeline_resume as resume
 
-from document_processor import database, files, pipeline
-from document_processor.jobs import REPORT_RECOVERY_REQUIRED, JobStore, Recorder
+from document_processor import database, files, jobs, pipeline
+from document_processor.config import fingerprint
+from document_processor.jobs import (
+    REPORT_RECOVERY_REQUIRED,
+    SOURCE_FILE,
+    JobStore,
+    Recorder,
+)
 from document_processor.report_text import REPORT_FILE
 
 OLD = b"# Historical report\r\n"
@@ -87,6 +94,178 @@ class ReportPublicationTests(unittest.TestCase):
         trial = new_trial(maximum)
         self.addCleanup(trial.doCleanups)
         return trial
+
+    def set_pinned_source_hash(self, trial, digest):
+        snapshot = {**trial.original, "source_hash": digest}
+        checksum = fingerprint(snapshot)
+        with trial.store.connect() as con:
+            con.execute(
+                "UPDATE job_configs SET snapshot=?, fingerprint=? WHERE job_id=?",
+                (json.dumps(snapshot), checksum, trial.job_id),
+            )
+            con.execute(
+                "UPDATE report_publications SET config_fingerprint=? WHERE job_id=?",
+                (checksum, trial.job_id),
+            )
+        return snapshot
+
+    def test_startup_rejects_an_invalid_pinned_source_before_installing_a_stage(self):
+        for invalid in (
+            "changed",
+            "missing",
+            "symlink",
+            "hardlink",
+            "fifo",
+            "malformed",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assert_startup_rejects_source(invalid)
+
+    def assert_startup_rejects_source(self, invalid):
+        trial = self.new_job()
+        report = report_path(trial)
+        report.write_bytes(OLD)
+        source = report.with_name(SOURCE_FILE)
+        pending = pending_before_rename(trial)
+        staged = report.with_name(pending["staging_name"])
+        if invalid == "malformed":
+            self.set_pinned_source_hash(trial, ["invalid digest"])
+        elif invalid == "changed":
+            source.write_bytes(b"!" + source.read_bytes()[1:])
+        else:
+            original = source.rename(source.with_name("source-original.pdf"))
+            if invalid == "symlink":
+                source.symlink_to(original)
+            elif invalid == "hardlink":
+                os.link(original, source)
+            elif invalid == "fifo":
+                os.mkfifo(source)
+
+        trial.restart()
+        self.assertEqual(report.read_bytes(), OLD)
+        self.assertTrue(staged.is_file())
+        self.assertIsNone(trial.publication())
+        self.assertEqual(
+            trial.store.get_job(trial.job_id)["error_code"], "source_changed"
+        )
+        attempt, steps = trial.steps()
+        self.assertEqual(
+            (attempt["id"], attempt["status"], steps["report"]["status"]),
+            (pending["run_id"], "failed", "failed"),
+        )
+        trial.assert_report_status(409)
+        trial.restart()
+        self.assertEqual(trial.steps()[0], attempt)
+        self.assertIsNone(trial.store.claim_next_job())
+        trial.assert_report_status(409)
+
+    def test_startup_rejects_source_substitution_during_hash_or_before_commit(self):
+        for during_hash in (True, False):
+            with self.subTest(during_hash=during_hash):
+                self.assert_startup_rejects_substituted_source(during_hash)
+
+    def assert_startup_rejects_substituted_source(self, during_hash):
+        trial = self.new_job()
+        report = report_path(trial)
+        source = report.with_name(SOURCE_FILE)
+        replacement = source.with_suffix(".substitute")
+        replacement.write_bytes(source.read_bytes())
+        pending_before_rename(trial)
+        copy_digest = files._copy_digest
+        verify_report = files.matches_report_publication
+
+        def replace_during_hash(stream, *args):
+            if descriptor_path(stream.fileno()) == source:
+                os.replace(replacement, source)
+            return copy_digest(stream, *args)
+
+        def replace_after_report_check(*args, **kwargs):
+            result = verify_report(*args, **kwargs)
+            self.assertTrue(result)
+            os.replace(replacement, source)
+            return result
+
+        fault = (
+            patch.object(files, "_copy_digest", side_effect=replace_during_hash)
+            if during_hash
+            else patch.object(
+                jobs,
+                "matches_report_publication",
+                side_effect=replace_after_report_check,
+            )
+        )
+        with fault:
+            trial.restart()
+        self.assertFalse(replacement.exists())
+        self.assertIsNone(trial.publication())
+        self.assertEqual(trial.store.get_job(trial.job_id)["status"], "failed")
+        trial.assert_report_status(409)
+
+    def test_large_source_is_hashed_once_outside_the_writer_lock_during_recovery(self):
+        trial = self.new_job()
+        source = report_path(trial).with_name(SOURCE_FILE)
+        size = 12 * 1024 * 1024 + 17
+        with source.open("wb") as stream:
+            stream.truncate(size)
+        snapshot = self.set_pinned_source_hash(trial, files.file_hash(source))
+        pending = pending_before_rename(trial)
+        regular_file = files._regular_file
+        limits = []
+
+        @contextmanager
+        def observe_open(parent, name, **options):
+            with regular_file(parent, name, **options) as stream:
+                if name != SOURCE_FILE:
+                    yield stream
+                    return
+
+                def read(limit):
+                    if not limits:
+                        # A distinct connection can write while the source is hashed.
+                        with closing(
+                            sqlite3.connect(trial.store.db_path, timeout=0)
+                        ) as con:
+                            con.execute("BEGIN IMMEDIATE")
+                            con.rollback()
+                    limits.append(limit)
+                    return stream.read(limit)
+
+                yield SimpleNamespace(fileno=stream.fileno, read=read)
+
+        calls, models = list(trial.calls), list(trial.models)
+        with patch.object(files, "_regular_file", side_effect=observe_open):
+            trial.restart()
+            trial.restart()
+        self.assertEqual(limits, [1024 * 1024] * 12 + [17, 1])
+        trial.assert_done()
+        trial.assert_report_status(200)
+        self.assertEqual(trial.store.attempt_count(trial.job_id), 1)
+        self.assertEqual(
+            trial.store.load_attempt_config(trial.job_id, pending["run_id"]), snapshot
+        )
+        self.assertEqual((trial.calls, trial.models), (calls, models))
+
+    def test_worker_recovery_rejects_source_changed_after_the_attempt_started(self):
+        trial = self.new_job()
+        report = report_path(trial)
+        source = report.with_name(SOURCE_FILE)
+        error = OSError(errno.ENOSPC, "failed rename")
+
+        def change_source(_job, _name):
+            source.write_bytes(b"%PDF-changed-after-start")
+            raise error
+
+        with patch.object(pipeline, "install_staged_report", side_effect=change_source):
+            self.assertIs(trial.execute_observing_error(), error)
+        self.assertFalse(report.exists())
+        self.assertIsNone(trial.publication())
+        self.assertEqual(trial.store.get_job(trial.job_id)["status"], "failed")
+        self.assertEqual(
+            trial.store.get_job(trial.job_id)["error_code"], "source_changed"
+        )
+        self.assertEqual(trial.steps()[0]["status"], "failed")
+        self.assertEqual(trial.store.attempt_count(trial.job_id), 1)
+        trial.assert_report_status(409)
 
     def test_archive_and_report_sync_order_and_scoped_wal_commits(self):
         for existing_archive in (False, True):
@@ -168,9 +347,13 @@ class ReportPublicationTests(unittest.TestCase):
             patch.object(os, "link", side_effect=link_archive),
             patch.object(os, "replace", side_effect=install),
             patch.object(files, "_matches_report_file", side_effect=verify_report),
+            patch.object(
+                jobs, "source_file_state", wraps=files.source_file_state
+            ) as check_source,
             observe_commits(commit),
         ):
             trial.assert_calls(trial.execute(), section=8, merge=2, final=1)
+        check_source.assert_not_called()
         self.assertEqual(staged_bytes, [report.read_bytes()])
         self.assertEqual((archive / ARCHIVE_NAME).read_bytes(), OLD)
         self.assertEqual(
