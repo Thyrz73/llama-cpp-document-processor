@@ -3,13 +3,15 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from document_processor import config, jobs
+from document_processor import config, database, jobs
 from document_processor.application import create_app
 from document_processor.settings import Settings
 
@@ -56,6 +58,11 @@ class HistoryAttemptTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.get_json()
 
+    def detail(self, identifier=JOB_ID):
+        response = self.browser.get(f"/api/jobs/{identifier}")
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()
+
     def metrics(self, identifier=JOB_ID):
         response = self.browser.get(f"/api/jobs/{identifier}/metrics")
         self.assertEqual(response.status_code, 200)
@@ -87,6 +94,179 @@ class HistoryAttemptTests(unittest.TestCase):
             error_code="stream_error",
         )
         return attempt
+
+    def detail_across_resume(self, merge_tokens, *, start_attempt=False):
+        before = self.detail()
+        config_read = threading.Event()
+        release_read = threading.Event()
+        execute = database._Connection.execute
+        reader = None
+        selects = 0
+
+        def pause_before_config(con, sql, *args):
+            nonlocal selects
+            if threading.current_thread() is reader and sql.startswith("SELECT "):
+                selects += 1
+                if selects == 2:
+                    config_read.set()
+                    if not release_read.wait(5):
+                        raise TimeoutError("Detail configuration read was not released")
+            return execute(con, sql, *args)
+
+        def read_detail():
+            nonlocal reader
+            reader = threading.current_thread()
+            try:
+                with self.browser.application.test_client() as client:
+                    response = client.get(f"/api/jobs/{JOB_ID}")
+                    self.assertEqual(response.status_code, 200)
+                    return response.get_json()
+            finally:
+                self.store.close(checkpoint=False)
+
+        with (
+            patch.object(database._Connection, "execute", pause_before_config),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            started = None
+            result = pool.submit(read_detail)
+            try:
+                self.assertTrue(config_read.wait(5))
+                resumed = self.other_browser.post(
+                    f"/api/jobs/{JOB_ID}/resume", json={"merge_tokens": merge_tokens}
+                )
+                self.assertEqual(resumed.status_code, 200)
+                if start_attempt:
+                    self.assertEqual(self.store.claim_next_job(), JOB_ID)
+                    started = self.store.start_attempt(JOB_ID, TIMESTAMP)
+            finally:
+                release_read.set()
+            during = result.result(timeout=5)
+        self.assertEqual(during, before)
+        self.assertNotIn("PRIVATE_", json.dumps(during))
+        after = self.detail()
+        self.assertEqual(after["configuration"], resumed.json["configuration"])
+        self.assertEqual(after["status"], "running" if started else "queued")
+        self.assertEqual(
+            (after["latest_attempt_id"], after["latest_attempt_status"]),
+            (started.run_id, "running")
+            if started
+            else (before["latest_attempt_id"], before["latest_attempt_status"]),
+        )
+        return before, after
+
+    def test_detail_keeps_original_config_when_resume_commits_between_reads(self):
+        self.record_failure()
+        before, _ = self.detail_across_resume(self.snapshot["merge_tokens"] + 256)
+        self.assertEqual(before["configuration"], config.public_config(self.snapshot))
+        self.assertEqual(before["status"], "failed")
+
+    def test_detail_keeps_prior_revision_and_attempt_across_resume_and_claim(self):
+        first_budget = self.snapshot["merge_tokens"] + 256
+        self.record_failure()
+        first = self.other_browser.post(
+            f"/api/jobs/{JOB_ID}/resume", json={"merge_tokens": first_budget}
+        )
+        self.assertEqual(first.status_code, 200)
+        previous = self.record_failure()
+        before, after = self.detail_across_resume(
+            first_budget + 256, start_attempt=True
+        )
+        self.assertEqual(before["configuration"], first.json["configuration"])
+        self.assertEqual(
+            (before["latest_attempt_id"], before["latest_attempt_status"]),
+            (previous.run_id, "failed"),
+        )
+        self.assertNotEqual(before["latest_attempt_id"], after["latest_attempt_id"])
+        self.assertNotIn("PRIVATE_", json.dumps(after))
+
+    def test_detail_verifies_selected_snapshot_even_when_history_is_cached(self):
+        self.record_failure()
+        resumed = self.other_browser.post(
+            f"/api/jobs/{JOB_ID}/resume",
+            json={"merge_tokens": self.snapshot["merge_tokens"] + 256},
+        )
+        self.assertEqual(resumed.status_code, 200)
+        self.assertEqual(
+            self.history()["jobs"][0]["configuration"], resumed.json["configuration"]
+        )
+        with self.store.connect() as con:
+            con.execute(
+                "UPDATE job_config_revisions SET snapshot=? WHERE job_id=?",
+                ('{"system_prompt":"PRIVATE_CORRUPT"}', JOB_ID),
+            )
+        with self.assertLogs("document-processor", level="ERROR") as logs:
+            response = self.browser.get(f"/api/jobs/{JOB_ID}")
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json["error_code"], "http_500")
+        self.assertNotIn(
+            "PRIVATE_", response.get_data(as_text=True) + "\n".join(logs.output)
+        )
+
+    def detail_queries(self, identifier):
+        statements = []
+        with self.store.connect() as con:
+            con.set_trace_callback(statements.append)
+        try:
+            response = self.browser.get(f"/api/jobs/{identifier}")
+        finally:
+            with self.store.connect() as con:
+                con.set_trace_callback(None)
+        selects = [sql for sql in statements if sql.startswith("SELECT ")]
+        self.assertEqual(statements, ["BEGIN", *selects, "COMMIT"])
+        return response, selects
+
+    def test_detail_uses_two_indexed_reads_with_legacy_and_missing_fallbacks(self):
+        self.add_legacy_jobs([LEGACY_ID])
+        original, original_reads = self.detail_queries(JOB_ID)
+        legacy, legacy_reads = self.detail_queries(LEGACY_ID)
+        missing, missing_reads = self.detail_queries("f" * 32)
+        self.assertEqual(
+            (original.status_code, legacy.status_code, missing.status_code),
+            (200, 200, 404),
+        )
+        self.assertEqual(
+            (len(original_reads), len(legacy_reads), len(missing_reads)), (2, 2, 1)
+        )
+        self.assertEqual(
+            original.json["configuration"], config.public_config(self.snapshot)
+        )
+        self.assertNotIn("configuration", legacy.json)
+        self.assertIsNone(legacy.json["latest_attempt_id"])
+        self.assertIsNone(legacy.json["latest_attempt_status"])
+        self.record_failure()
+        revised = self.other_browser.post(
+            f"/api/jobs/{JOB_ID}/resume",
+            json={"merge_tokens": self.snapshot["merge_tokens"] + 256},
+        )
+        self.assertEqual(revised.status_code, 200)
+        response, revised_reads = self.detail_queries(JOB_ID)
+        self.assertEqual(response.json["configuration"], revised.json["configuration"])
+        self.assertEqual(len(revised_reads), 2)
+
+        with self.store.connect() as con:
+            plan = " ".join(
+                row["detail"]
+                for sql in [*original_reads, revised_reads[1]]
+                for row in con.execute("EXPLAIN QUERY PLAN " + sql)
+            )
+        self.assertIn("SEARCH jobs USING INDEX sqlite_autoindex_jobs_1", plan)
+        self.assertIn("SEARCH attempt USING INTEGER PRIMARY KEY", plan)
+        self.assertRegex(
+            plan, r"SEARCH job_runs USING COVERING INDEX job_runs_(by_job|identity)"
+        )
+        self.assertIn(
+            "SEARCH selected USING INDEX sqlite_autoindex_job_config_selections_1", plan
+        )
+        self.assertIn(
+            "SEARCH job_configs USING INDEX sqlite_autoindex_job_configs_1", plan
+        )
+        self.assertIn(
+            "SEARCH job_config_revisions USING INDEX sqlite_autoindex_job_config_revisions_1",
+            plan,
+        )
+        self.assertNotIn("SCAN ", plan)
+        self.assertNotIn("USE TEMP B-TREE", plan)
 
     def test_browser_contract_fixture_matches_real_api_responses(self):
         self.add_legacy_jobs([LEGACY_ID])

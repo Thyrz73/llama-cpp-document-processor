@@ -36,12 +36,9 @@ def list_jobs():
 def job_info(job_id):
     """Return the job, latest attempt and verified public configuration, or HTTP 404."""
     services = get_services()
-    job = services.store.get_job(job_id, include_attempt=True)
+    job = services.store.get_job_detail(job_id)
     if not job:
         abort(404)
-    config = services.store.load_config(job_id)
-    if config:
-        job["configuration"] = job_config.public_config(config)
     return jsonify(services.public_job(job))
 
 

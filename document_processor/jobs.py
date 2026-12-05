@@ -446,6 +446,28 @@ class JobStore:
             row = con.execute(query, (job_id,)).fetchone()
         return None if row is None else self.serialize(row)
 
+    def get_job_detail(self, job_id):
+        """Return the job, latest attempt and verified public config from one snapshot."""
+        with self.connect() as con:
+            con.execute("BEGIN")
+            row = con.execute(
+                f"SELECT jobs.*, {LATEST_ATTEMPT_COLUMNS}, "
+                "COALESCE(selected.revision, 0) AS selected_revision FROM jobs "
+                f"{LATEST_ATTEMPT_JOIN}"
+                "LEFT JOIN job_config_selections AS selected ON selected.job_id=jobs.id "
+                "WHERE jobs.id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            saved = self._config_row(con, job_id, row["selected_revision"])
+            config = self._decode_config(saved) if saved is not None else None
+            public = public_config(config, saved["fingerprint"]) if config else None
+        job = self.serialize(row)
+        if public is not None:
+            job["configuration"] = public
+        return job
+
     def get_live_job(self, job_id):
         """Read job state and the latest attempt together, without loading its configuration."""
         with self.connect() as con:
