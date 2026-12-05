@@ -180,6 +180,10 @@ class Worker:
                 event("worker_job_interrupted", job_id=job_id, status="interrupted")
             except Exception as exc:
                 try:
+                    if after_attempt_id is not None and self._recover_publication(
+                        job_id, after_attempt_id, exc
+                    ):
+                        return
                     if isinstance(exc, Cancelled):
                         self.store.update_job(
                             job_id,
@@ -204,3 +208,20 @@ class Worker:
                     raise exc from None
             finally:
                 self._signals.pop(job_id, None)
+
+    def _recover_publication(self, job_id, after_attempt_id, exc):
+        cancelled = isinstance(exc, Cancelled)
+        try:
+            handled = self.store.resolve_report_failure(
+                job_id, after_attempt_id, cancelled=cancelled
+            )
+        except Exception as recovery_error:
+            failure("report_recovery_required", recovery_error, job_id=job_id)
+            # The writer has stopped. Record the actionable state, or settle a
+            # cancellation that acquired the write lock after recovery failed.
+            handled = self.store.resolve_report_failure(
+                job_id, after_attempt_id, cancelled=cancelled, defer=True
+            )
+        if handled and not cancelled:
+            failure("report_publication_error", exc, job_id=job_id)
+        return handled

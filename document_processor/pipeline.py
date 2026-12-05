@@ -156,7 +156,7 @@ class JobRun:
         self.preview_persisted_at = float("-inf")
         self.calls = 0
         self.saving_step: tuple[int, float] | None = None
-        self.report_prepared = False
+        self.report_intent_possible = False
         self.last_percent: int | None = None
         self.extraction_phase: str | None = None
         self.extraction_persisted_at = float("-inf")
@@ -238,12 +238,11 @@ class JobRun:
 
     def _record_unfinished_attempt(self, exc: BaseException) -> None:
         """Retain pending publications for recovery and record other failures."""
+        if self.report_intent_possible:
+            # The worker settles prepared publication using the durable record.
+            return
         if isinstance(exc, Cancelled):
             status, metrics = "cancelled", {"error_code": "cancelled"}
-        elif self.report_prepared:
-            # Keep the saving step and attempt available for recovery of the
-            # exact staged or published inode.
-            return
         elif isinstance(exc, WorkerStopping):
             status, metrics = "interrupted", {"stop_category": "interrupted"}
         else:
@@ -621,7 +620,7 @@ class JobRun:
                 self.model.check_cancelled()
                 # Retain the file unless a failed prepare can be shown to have
                 # left no intent. An exception can arrive after the commit.
-                self.report_prepared = True
+                self.report_intent_possible = True
                 self.recorder.prepare_report(
                     handle,
                     name=name,
@@ -632,14 +631,14 @@ class JobRun:
                     provenance=self._provenance(),
                 )
             except BaseException:
-                if self.report_prepared:
+                if self.report_intent_possible:
                     with suppress(sqlite3.Error):
-                        self.report_prepared = self.recorder.has_report_intent(
+                        self.report_intent_possible = self.recorder.has_report_intent(
                             staging_name
                         )
                 raise
             finally:
-                if not self.report_prepared:
+                if not self.report_intent_possible:
                     self._cleanup(
                         "report_stage_discard",
                         lambda: os.unlink(staging_name, dir_fd=job),

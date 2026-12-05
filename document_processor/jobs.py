@@ -44,6 +44,7 @@ LATEST_ATTEMPT_JOIN = (
     "LEFT JOIN job_runs AS attempt ON attempt.id=("
     "SELECT id FROM job_runs WHERE job_id=jobs.id ORDER BY id DESC LIMIT 1) "
 )
+REPORT_RECOVERY_REQUIRED = "publication_recovery_required"
 
 # Columns that update_job() may change; every other column is fixed at creation.
 UPDATABLE_COLUMNS = {
@@ -486,8 +487,7 @@ class JobStore:
         where = "id=?"
         if worker_terminal:
             where += " AND status='running'"
-            if values["status"] == "failed":
-                where += " AND NOT EXISTS (SELECT 1 FROM report_publications WHERE job_id=jobs.id)"
+            where += " AND NOT EXISTS (SELECT 1 FROM report_publications WHERE job_id=jobs.id)"
         with self.connect() as con:
             if values.get("status") == "done":
                 con.execute("BEGIN IMMEDIATE")
@@ -532,6 +532,102 @@ class JobStore:
             if report is None:
                 raise RuntimeError("The published report could not be verified.")
         self._log_report_completion(report)
+
+    def resolve_report_failure(
+        self, job_id, after_attempt_id, *, cancelled=False, defer=False
+    ):
+        """Settle this worker's pending publication, or leave it for startup after an error."""
+        query = """SELECT p.*, j.status AS job_status, j.cancel_requested FROM jobs j
+            LEFT JOIN report_publications p ON p.job_id=j.id AND p.run_id>?
+                AND p.run_id=(SELECT MAX(id) FROM job_runs WHERE job_id=j.id)
+            WHERE j.id=?"""
+        args = (after_attempt_id, job_id)
+        # Ordinary processing failures do not need a durable write transaction.
+        with self.connect() as con:
+            report = con.execute(query, args).fetchone()
+        if (
+            report is None
+            or report["job_status"] != "running"
+            or report["run_id"] is None
+        ):
+            return report is not None and report["job_status"] == "done"
+        completed = None
+        with self.connect(durable=True) as con:
+            con.execute("BEGIN IMMEDIATE")
+            report = con.execute(query, args).fetchone()
+            if (
+                report is None
+                or report["job_status"] != "running"
+                or report["run_id"] is None
+            ):
+                return report is not None and report["job_status"] == "done"
+            if cancelled or report["cancel_requested"]:
+                self._abandon_report(con, report, "cancelled")
+            elif defer:
+                con.execute(
+                    "UPDATE jobs SET phase_code=?, stage='Report recovery required', updated_at=? WHERE id=?",
+                    (REPORT_RECOVERY_REQUIRED, utcnow(), job_id),
+                )
+            else:
+                completed = self._complete_report(
+                    con, job_id, report["run_id"], recovery=True
+                )
+                if completed is None:
+                    self._abandon_report(con, report, "failed")
+        if completed is not None:
+            self._log_report_completion(completed)
+        return True
+
+    def _abandon_report(self, con, report, status):
+        """Close a cancelled or definitively unrecoverable intent without touching files."""
+        cancelled = status == "cancelled"
+        code = "cancelled" if cancelled else "report_save_failed"
+        job_id, run_id = report["job_id"], report["run_id"]
+        finished = now()
+        metrics = json.dumps(
+            {
+                "error_code": code,
+                "duration_ms": report["step_duration_ms"],
+                "duration_source": "application",
+            }
+        )
+        con.execute(
+            "UPDATE job_steps SET status=?, finished_at=?, metrics=? "
+            "WHERE id=? AND job_id=? AND run_id=? AND status='running'",
+            (status, finished, metrics, report["step_id"], job_id, run_id),
+        )
+        con.execute(
+            "UPDATE job_runs SET status=?, finished_at=?, duration_ms=?, provenance=? "
+            "WHERE id=? AND job_id=? AND status='running'",
+            (
+                status,
+                finished,
+                report["run_duration_ms"],
+                report["provenance"],
+                run_id,
+                job_id,
+            ),
+        )
+        job_updated = con.execute(
+            "UPDATE jobs SET status=?, phase_code=?, phase_args='{}', stage=?, error=?, "
+            "error_code=?, cancel_requested=?, updated_at=? WHERE id=?",
+            (
+                status,
+                status,
+                "Cancelled" if cancelled else "Error",
+                "" if cancelled else "The report could not be saved.",
+                "cancelled" if cancelled else "analysis_failed",
+                int(cancelled),
+                utcnow(),
+                job_id,
+            ),
+        ).rowcount
+        consumed = con.execute(
+            "DELETE FROM report_publications WHERE job_id=? AND run_id=?",
+            (job_id, run_id),
+        ).rowcount
+        if not job_updated == consumed == 1:
+            raise RuntimeError("The unfinished publication could not be closed.")
 
     def _complete_report(self, con, job_id, run_id, *, recovery=False):
         """Complete only the current attempt's exact report inside the write transaction."""
@@ -683,7 +779,8 @@ class JobStore:
         with self.connect() as con:
             con.execute("BEGIN IMMEDIATE")
             row = con.execute(
-                "SELECT status,cancel_requested FROM jobs WHERE id=?", (job_id,)
+                "SELECT status,cancel_requested,phase_code FROM jobs WHERE id=?",
+                (job_id,),
             ).fetchone()
             if row is None:
                 return "missing", None
@@ -691,6 +788,13 @@ class JobStore:
                 return "already_cancelled", "cancelled"
             if row["status"] not in ("queued", "running"):
                 return "not_active", row["status"]
+            if row["phase_code"] == REPORT_RECOVERY_REQUIRED:
+                report = con.execute(
+                    "SELECT * FROM report_publications WHERE job_id=?", (job_id,)
+                ).fetchone()
+                if report is not None:
+                    self._abandon_report(con, report, "cancelled")
+                    return "cancelled", "cancelled"
             if row["cancel_requested"]:
                 return "already_requested", row["status"]
             queued = row["status"] == "queued"
@@ -1151,11 +1255,6 @@ class Recorder:
                 "UPDATE job_runs SET finished_at=?,status=?,duration_ms=? WHERE id=?",
                 (now(), status, (time.monotonic() - self.started) * 1000, self.run_id),
             )
-            if status == "cancelled":
-                con.execute(
-                    "DELETE FROM report_publications WHERE job_id=? AND run_id=?",
-                    (self.job_id, self.run_id),
-                )
         event(
             "job_attempt_finished",
             job_id=self.job_id,

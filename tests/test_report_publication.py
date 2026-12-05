@@ -18,7 +18,7 @@ from unittest.mock import patch
 import test_pipeline_resume as resume
 
 from document_processor import database, files, pipeline
-from document_processor.jobs import JobStore, Recorder
+from document_processor.jobs import REPORT_RECOVERY_REQUIRED, JobStore, Recorder
 from document_processor.report_text import REPORT_FILE
 
 OLD = b"# Historical report\r\n"
@@ -273,7 +273,7 @@ class ReportPublicationTests(unittest.TestCase):
             patch.object(os, "fsync", side_effect=sync),
         ):
             self.assertIs(trial.execute_observing_error(), error)
-        pending = trial.assert_publication_pending()
+        pending = trial.assert_publication_pending(phase=REPORT_RECOVERY_REQUIRED)
         published = report.read_bytes()
         published_inode = report.stat().st_ino
         self.assertNotEqual(published, OLD)
@@ -305,7 +305,10 @@ class ReportPublicationTests(unittest.TestCase):
             self.assertRaises(OSError),
         ):
             trial.store.initialize()
-        self.assertEqual(tuple(trial.assert_publication_pending()), tuple(pending))
+        self.assertEqual(
+            tuple(trial.assert_publication_pending(phase=REPORT_RECOVERY_REQUIRED)),
+            tuple(pending),
+        )
         self.assertEqual(report.stat().st_ino, published_inode)
         self.assertFalse(staged.exists())
 
@@ -386,7 +389,11 @@ class ReportPublicationTests(unittest.TestCase):
             policy = synchronous(con)
             if policy == 2:
                 policies.append(policy)
-                if len(policies) == failing_commit:
+                if (
+                    len(policies) == failing_commit
+                    or failing_commit == 2
+                    and len(policies) == 3
+                ):
                     failed_connections.append(con)
                     try:
                         return deny_commit(con, finish)
@@ -398,7 +405,7 @@ class ReportPublicationTests(unittest.TestCase):
             self.assertIsInstance(
                 trial.execute_observing_error(), sqlite3.DatabaseError
             )
-        self.assertEqual(policies, [2] * failing_commit)
+        self.assertEqual(policies, [2] * (1 if failing_commit == 1 else 4))
         with self.assertRaises(sqlite3.ProgrammingError):
             failed_connections[0].execute("SELECT 1")
         with trial.store.connect() as con:
@@ -414,7 +421,7 @@ class ReportPublicationTests(unittest.TestCase):
             trial.assert_report_status(409)
             return
 
-        pending = trial.assert_publication_pending()
+        pending = trial.assert_publication_pending(phase=REPORT_RECOVERY_REQUIRED)
         expected = report.read_bytes()
         self.assertNotEqual(expected, OLD)
         startup_policies = []
@@ -426,7 +433,10 @@ class ReportPublicationTests(unittest.TestCase):
         with observe_commits(fail_recovery), self.assertRaises(sqlite3.DatabaseError):
             trial.store.initialize()
         self.assertEqual(startup_policies, [2])
-        self.assertEqual(tuple(trial.assert_publication_pending()), tuple(pending))
+        self.assertEqual(
+            tuple(trial.assert_publication_pending(phase=REPORT_RECOVERY_REQUIRED)),
+            tuple(pending),
+        )
         calls, models = list(trial.calls), list(trial.models)
         trial.restart()
         trial.assert_done()
@@ -441,16 +451,28 @@ class ReportPublicationTests(unittest.TestCase):
         trial = self.new_job()
         report = report_path(trial)
         error = sqlite3.OperationalError("simulated error reported after commit")
+        commit_reported_error = False
 
         def report_error_after_commit(con, finish):
+            nonlocal commit_reported_error
             result = finish()
-            if synchronous(con) == 2:
+            if not commit_reported_error and synchronous(con) == 2:
+                commit_reported_error = True
                 raise error
             return result
 
-        with observe_commits(report_error_after_commit):
+        # Keep the stage after the failed immediate recovery so startup can
+        # exercise the same durable intent left by the ambiguous commit.
+        with (
+            observe_commits(report_error_after_commit),
+            patch.object(
+                files,
+                "install_staged_report",
+                side_effect=OSError(errno.ENOSPC, "no space"),
+            ),
+        ):
             self.assertIs(trial.execute_observing_error(), error)
-        pending = trial.assert_publication_pending()
+        pending = trial.assert_publication_pending(phase=REPORT_RECOVERY_REQUIRED)
         staged = report.with_name(pending["staging_name"])
         expected = staged.read_bytes()
         self.assertFalse(report.exists())
@@ -458,6 +480,173 @@ class ReportPublicationTests(unittest.TestCase):
         trial.assert_done()
         self.assertEqual(report.read_bytes(), expected)
         self.assertFalse(staged.exists())
+        self.assertIsNone(trial.publication())
+        self.assertEqual(trial.store.attempt_count(trial.job_id), 1)
+
+    def test_worker_closes_rename_failure_with_an_unverifiable_stage(self):
+        for invalid in ("missing", "wrong digest"):
+            with self.subTest(invalid=invalid):
+                self.assert_worker_closes_unverifiable_stage(invalid)
+
+    def assert_worker_closes_unverifiable_stage(self, invalid):
+        trial = self.new_job(maximum=3)
+        trial.execute()
+        report = report_path(trial)
+        previous, inode = report.read_bytes(), report.stat().st_ino
+        trial.store.update_job(trial.job_id, status="failed")
+        trial.retry()
+        error = OSError(errno.ENOSPC, "no space before replacement")
+
+        def fail(_job, name):
+            stage = report.with_name(name)
+            self.assertEqual(stage.read_bytes(), previous)
+            if invalid == "missing":
+                stage.unlink()
+            else:
+                info = stage.stat()
+                stage.write_bytes(b"!" + previous[1:])
+                os.utime(stage, ns=(info.st_atime_ns, info.st_mtime_ns))
+            raise error
+
+        with patch.object(pipeline, "install_staged_report", side_effect=fail):
+            self.assertIs(trial.execute_observing_error(), error)
+        self.assertIsNone(trial.publication())
+        self.assertEqual((report.read_bytes(), report.stat().st_ino), (previous, inode))
+        archived = (
+            report.parent
+            / "previous_reports"
+            / (hashlib.sha256(previous).hexdigest() + ".md")
+        )
+        self.assertEqual(archived.read_bytes(), previous)
+        self.assertEqual(trial.store.get_job(trial.job_id)["status"], "failed")
+        run, steps = trial.steps()
+        self.assertEqual(
+            (run["status"], steps["report"]["status"]), ("failed", "failed")
+        )
+        self.assertEqual(steps["report"]["metrics"]["error_code"], "report_save_failed")
+        self.assertIsNone(trial.store.claim_next_job())
+        trial.assert_report_status(409)
+        trial.retry()
+
+    def test_worker_recovers_staged_or_installed_report_at_last_allowance(self):
+        for after_rename in (False, True):
+            with self.subTest(after_rename=after_rename):
+                self.assert_worker_recovers_report(after_rename)
+
+    def assert_worker_recovers_report(self, after_rename):
+        trial = self.new_job()
+        report = report_path(trial)
+        report.write_bytes(OLD)
+        expected = []
+        error = OSError(errno.ENOSPC, "ambiguous replacement")
+        rename = os.replace
+
+        def fail_once(source, destination, **kwargs):
+            if destination == REPORT_FILE and not expected:
+                staged = report.with_name(source)
+                expected.append((staged.read_bytes(), staged.stat().st_ino))
+                if after_rename:
+                    rename(source, destination, **kwargs)
+                raise error
+            return rename(source, destination, **kwargs)
+
+        with patch.object(os, "replace", side_effect=fail_once):
+            self.assertIs(trial.execute_observing_error(), error)
+        self.assertEqual([(report.read_bytes(), report.stat().st_ino)], expected)
+        self.assertEqual(
+            (report.parent / "previous_reports" / ARCHIVE_NAME).read_bytes(), OLD
+        )
+        trial.assert_done()
+        trial.assert_report_status(200)
+        self.assertIsNone(trial.publication())
+        self.assertEqual(len(trial.calls), 11)
+        self.assertEqual(len(trial.models), 1)
+        self.assertEqual(trial.store.attempt_count(trial.job_id), 1)
+        metrics = trial.store.metrics(trial.job_id)
+        trial.restart()
+        self.assertEqual(trial.store.metrics(trial.job_id), metrics)
+
+    def test_cancel_during_or_after_bounded_recovery_preserves_files(self):
+        for cancel_during_failure in (False, True):
+            with self.subTest(cancel_during_failure=cancel_during_failure):
+                self.assert_cancel_pending_report(cancel_during_failure)
+
+    def assert_cancel_pending_report(self, cancel_during_failure):
+        trial = self.new_job(maximum=2)
+        report = report_path(trial)
+        report.write_bytes(OLD)
+        base = f"/api/jobs/{trial.job_id}"
+        error = OSError(errno.ENOSPC, "persistent storage failure")
+
+        def fail_rename(source, destination, **kwargs):
+            if destination == REPORT_FILE:
+                if cancel_during_failure:
+                    self.assertEqual(
+                        trial.client.post(f"{base}/cancel").status_code, 202
+                    )
+                raise error
+            return rename(source, destination, **kwargs)
+
+        rename = os.replace
+        with patch.object(os, "replace", side_effect=fail_rename) as install:
+            self.assertIs(trial.execute_observing_error(), error)
+        report_renames = [
+            call for call in install.call_args_list if call.args[1] == REPORT_FILE
+        ]
+        self.assertEqual(len(report_renames), 1 if cancel_during_failure else 2)
+        stage = report.with_name(report_renames[0].args[0])
+        if not cancel_during_failure:
+            pending = trial.assert_publication_pending(phase=REPORT_RECOVERY_REQUIRED)
+            self.assertEqual(pending["staging_name"], stage.name)
+            self.assertEqual(
+                trial.client.get(base).json["phase_code"], REPORT_RECOVERY_REQUIRED
+            )
+            for endpoint in ("retry", "resume", "delete"):
+                response = trial.client.post(
+                    f"{base}/{endpoint}",
+                    json={"final_tokens": 512} if endpoint == "resume" else None,
+                )
+                self.assertEqual(response.status_code, 409)
+            self.assertIsNone(trial.store.claim_next_job())
+            response = trial.client.post(f"{base}/cancel")
+            self.assertEqual(
+                (response.status_code, response.json["status"]), (202, "cancelled")
+            )
+        self.assertEqual(trial.client.post(f"{base}/cancel").status_code, 200)
+        self.assertEqual(report.read_bytes(), OLD)
+        self.assertTrue(stage.is_file())
+        self.assertEqual(
+            (report.parent / "previous_reports" / ARCHIVE_NAME).read_bytes(), OLD
+        )
+        self.assertIsNone(trial.publication())
+        run, steps = trial.steps()
+        self.assertEqual(
+            (run["status"], steps["report"]["status"]), ("cancelled", "cancelled")
+        )
+        trial.restart()
+        self.assertEqual(trial.store.get_job(trial.job_id)["status"], "cancelled")
+        trial.assert_report_status(409)
+
+    def test_exception_after_terminal_commit_cannot_reopen_success(self):
+        trial = self.new_job()
+        finish = trial.store.complete_report
+        error = OSError("after terminal commit")
+
+        def complete_then_raise(*args):
+            finish(*args)
+            raise error
+
+        with (
+            patch.object(
+                trial.store, "complete_report", side_effect=complete_then_raise
+            ),
+            self.assertLogs("document-processor", level="ERROR") as logs,
+        ):
+            self.assertIs(trial.execute_observing_error(), error)
+        self.assertIn("report_publication_error", "\n".join(logs.output))
+        self.assertNotIn("job_failed", "\n".join(logs.output))
+        trial.assert_done()
+        trial.assert_report_status(200)
         self.assertIsNone(trial.publication())
         self.assertEqual(trial.store.attempt_count(trial.job_id), 1)
 

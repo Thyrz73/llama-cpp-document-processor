@@ -39,6 +39,7 @@ class ExtractionProgressTests(unittest.TestCase):
         self.store.start_attempt.return_value.config_revision = 0
         self.store.get_live_job.return_value = ({}, None)
         self.store.failed_phase.return_value = None
+        self.store.resolve_report_failure.return_value = False
         self.store.job_dir.return_value = self.directory
         self.store.get_job.return_value = {
             "question": "Analyze",

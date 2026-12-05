@@ -37,7 +37,7 @@ from document_processor.errors import (
     WorkerStopping,
 )
 from document_processor.files import atomic_json, file_hash
-from document_processor.jobs import JobStore, Recorder
+from document_processor.jobs import REPORT_RECOVERY_REQUIRED, JobStore, Recorder
 from document_processor.model_client import ModelClient
 from document_processor.observability import log
 from document_processor.report_text import REPORT_FILE
@@ -516,7 +516,9 @@ class PipelineResumeTests(unittest.TestCase):
                     error = self.execute_observing_error()
                 self.assertIsInstance(error, error_type)
                 self.assertNotIn("PRIVATE_", "\n".join(logs.output))
-                pending = self.assert_publication_pending()
+                pending = self.assert_publication_pending(
+                    phase=REPORT_RECOVERY_REQUIRED
+                )
                 self.assertEqual(pending["revision"], 1)
                 self.assertEqual(
                     pending["config_fingerprint"], config.fingerprint(selected)
@@ -536,7 +538,10 @@ class PipelineResumeTests(unittest.TestCase):
                 with self.assertRaises(error_type):
                     self.store.initialize()
                 self.assertEqual(
-                    tuple(self.assert_publication_pending()), tuple(pending)
+                    tuple(
+                        self.assert_publication_pending(phase=REPORT_RECOVERY_REQUIRED)
+                    ),
+                    tuple(pending),
                 )
                 with self.store.connect() as con:
                     con.execute("DROP TRIGGER terminal_fault")
@@ -752,22 +757,20 @@ class PipelineResumeTests(unittest.TestCase):
         self.bind_application()
         self.create()
         primary = sqlite3.OperationalError("PRIVATE_TERMINAL_FAILURE")
-        update = self.store.update_job
-
-        def fail_recording(job_id, **values):
-            if values.get("status") == "failed":
-                raise OSError("PRIVATE_WORKER_FAILURE")
-            update(job_id, **values)
-
         self.assertEqual(self.store.claim_next_job(), self.job_id)
         with (
             patch.object(self.store, "complete_report", side_effect=primary),
-            patch.object(self.store, "update_job", side_effect=fail_recording),
+            patch.object(
+                self.store,
+                "resolve_report_failure",
+                side_effect=OSError("PRIVATE_WORKER_FAILURE"),
+            ) as recovery,
             self.assertRaises(sqlite3.OperationalError) as raised,
             self.assertLogs(log, level="ERROR") as logs,
         ):
             self.services.worker.run_claimed(self.job_id)
         self.assertIs(raised.exception, primary)
+        self.assertEqual(recovery.call_count, 2)
         output = "\n".join(logs.output)
         self.assertIn("worker_failure_recording_failed", output)
         self.assertNotIn("PRIVATE_", output)
