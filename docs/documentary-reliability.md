@@ -1,54 +1,54 @@
-# Fiabilité documentaire — audit et compte rendu d’implémentation
+# Documentary reliability audit and implementation report
 
-> Ce rapport décrit le code au moment de l’audit. Les emplacements cités (`app.py`, `run`, `generate`…) ont été réorganisés depuis : voir l’[architecture actuelle](architecture.md).
+> This report describes the code at the time of the audit. The cited locations and functions, including `app.py`, `run` and `generate`, have since been reorganized. See the [current architecture](architecture.md).
 
-Validation locale du 2 novembre 2026. Aucun déploiement, appel à un modèle réel, changement de serveur, commit ou push.
+Local validation took place on November 2, 2026. It involved no deployment, live model calls, server changes, commits or pushes.
 
-## Diagnostic de l’existant
+## Findings before the changes
 
-L’audit a précédé les modifications. Le pipeline V2 est déjà séquentiel, borné en contexte et reprenable ; il n’a pas été reconstruit.
+The audit preceded the changes. The V2 pipeline already ran sequentially, enforced context limits and supported resuming analyses. The changes built on that pipeline.
 
-| Élément audité | Implantation et constat avant modification |
+| Area | Implementation and findings before the changes |
 | --- | --- |
-| Point d’entrée | `app.py` : Flask/Waitress, `worker_loop`, `analyze_job` → `pipeline.run`. L’import ne démarre pas le serveur. |
-| Extraction | `extract_pdf` : PyMuPDF, repli pypdf, OCR sélectif Tesseract. Numéros PDF physiques conservés ; texte partiel conservé et signalé. |
-| Découpage | `split_with_page`, `make_chunks` : passages bornés et tokenisés, marqueurs ajoutés par passage, liste des pages de chaque section. |
-| Marqueurs | `[Page N]` provient de l’extraction, mais des références peuvent aussi apparaître dans le texte non fiable du PDF. |
-| Prompts | `prompts.TEMPLATES` et `instruction` ; copie immuable par tâche. Plusieurs distinctions scientifiques demandées existaient déjà. |
-| Appel llama.cpp | `ModelClient.complete` → `generate`, messages indépendants et plafond de contexte vérifié avec le tokenizer du moteur. |
-| Streaming | SSE UTF-8, délai maximal, annulation, verrou évitant deux flux simultanés ; sortie tronquée refusée. |
-| Raisonnement/réponse | `ThinkingSplitter` et canal séparé du moteur ; raisonnement exclu des notes et du rapport. |
-| Notes | Markdown brut, artefacts vérifiés par empreintes. Pas de registre numérique indépendant des générations. |
-| Fusions | `plan_groups`, groupes ordonnés de quatre au maximum, singleton conservé, garde contre les boucles. Seul le texte généré était transmis. |
-| Rapport | Dernière génération puis en-tête localisé et publication atomique. Le prompt imposait des rubriques et une réponse directe, même redondantes. |
-| Sauvegarde/reprise | SQLite, snapshots privés, manifestes et dépendances, archivage des anciens rapports. Fonctionnalités conservées. |
-| Profils | `profiles.py` : Low/Medium/High/Ultra ; `config.resolve` conserve aussi le mode historique et les ajustements de détail. |
-| Vérifications | Comptages de différences entre ensembles de chaînes numériques et de références. Ni association entité/valeur, ni avertissement publié pour une page impossible. |
-| Tests | 66 tests Python existants, tests navigateur Node, plan de benchmark hors ligne. Deux tests exigent Tesseract réel. |
+| Entry point | `app.py` used Flask/Waitress, with `worker_loop` and `analyze_job` calling `pipeline.run`. Importing the module left the server stopped. |
+| Extraction | `extract_pdf` used PyMuPDF with a pypdf fallback and selective Tesseract OCR. It preserved physical PDF page numbers and kept partial text with a warning. |
+| Chunking | `split_with_page` and `make_chunks` produced token-bounded passages, added markers to each passage and listed the pages in each section. |
+| Page markers | Extraction supplied `[Page N]` markers. References could also appear in the untrusted PDF text. |
+| Prompts | `prompts.TEMPLATES` and `instruction` supplied an immutable copy per job. Several of the requested scientific distinctions were already present. |
+| llama.cpp calls | `ModelClient.complete` called `generate` with independent messages and checked the context ceiling with the engine's tokenizer. |
+| Streaming | UTF-8 SSE, a timeout and cancellation support. A lock prevented concurrent streams, and the client rejected truncated output. |
+| Reasoning and answers | `ThinkingSplitter` and the engine's separate channel kept reasoning out of the notes and report. |
+| Notes | Raw Markdown artifacts were verified by hash. They provided no numeric evidence independent of model generation. |
+| Merges | `plan_groups` made ordered groups of up to four, retained singletons and guarded against loops. Only generated text passed to the next stage. |
+| Report | The pipeline added a localized header after the final generation and published the report atomically. The prompt required sections and a direct answer even when they repeated information. |
+| Saving and resuming | SQLite, private snapshots, manifests and dependencies, and archives of previous reports. These features were retained. |
+| Profiles | `profiles.py` offered Low, Medium, High and Ultra. `config.resolve` also supported legacy mode and detail adjustments. |
+| Checks | The checks counted differences between sets of numeric strings and references. They tracked neither entity–value associations nor publishable warnings for nonexistent pages. |
+| Tests | There were 66 Python tests, Node browser tests and an offline benchmark plan. Two tests required Tesseract. |
 
-**Causes établies dans le code :** une valeur présente dans le texte mais attribuée à une autre entité échappait aux compteurs ; les réserves et références omises par une génération n’étaient pas récupérées depuis une provenance indépendante ; les alertes mécaniques n’étaient pas publiées dans le rapport.
+The code showed three causes. A value present in the text but attributed to another entity escaped the counters. Caveats and references omitted by a generation could not be recovered from an independent source. Mechanical warnings were missing from the published report.
 
-**Causes plausibles, non démontrées :** taille du modèle, ordre d’extraction des tableaux, compression successive et longueur des consignes peuvent contribuer aux erreurs. Sans exécution comparative de Qwen et sans rapports historiques complets, on ne peut pas attribuer une erreur précise à l’un de ces facteurs.
+Model size, table extraction order, repeated compression and instruction length are plausible contributing factors. Assigning a specific error to any of them would require comparative Qwen runs and complete historical reports.
 
-## Modifications et fonctionnement
+## Implementation and behavior
 
-Organisation actuelle : `evidence.py` porte l’extraction/sélection des preuves et la version 1 ; `checks.py` porte les contrôles mécaniques et leur normalisation temporaire ; `report_text.py` regroupe les messages FR/EN, l’en-tête et les avertissements déterministes ainsi que le nom physique `rapport_final.md`. `reliability.py` conserve les anciens imports par réexport explicite, et `prompts.report_header` reste disponible. Ce découpage ne change ni les données, ni l’ordre des avertissements, ni les empreintes ou la réutilisation des caches. Les consignes du modèle restent dans `prompts.py`, les traductions du navigateur dans `static/translations.json` ; aucun de ces textes n’est substitué à l’autre. Voir le [découpage courant](architecture.md#reliability-and-report-text) et les tests d’égalité avec les sorties antérieures dans `tests/test_reliability_contracts.py`.
+`evidence.py` now handles evidence extraction and selection and defines version 1. `checks.py` contains mechanical checks and their temporary normalization. `report_text.py` contains the French and English messages, the deterministic header and warnings, and the on-disk filename `rapport_final.md`. `reliability.py` explicitly re-exports earlier imports, and `prompts.report_header` remains available. The split preserves data, warning order, hashes and cache reuse. Model instructions live in `prompts.py` and browser translations live in `static/translations.json`. Each is used for its original purpose. See the [current module layout](architecture.md#reliability-and-report-text) and the tests in `tests/test_reliability_contracts.py` that compare outputs before and after the split.
 
-| Fichier / fonctions | Changement et effet | Coût supplémentaire |
+| File and functions | Change and effect | Additional cost |
 | --- | --- | --- |
-| `app.py` / `make_chunks` | Ajout de `parts`, passages exacts et pages physiques, indépendamment des marqueurs contenus dans le texte. Texte envoyé au modèle inchangé à cette étape. | Une copie des passages dans les données de découpage et sur disque. |
-| `reliability.py` / `build_evidence`, `extract_comparisons` | Registre indépendant des réponses : lignes numériques reconnues, contexte, périodes, unités, pages, identifiants, réserves lexicales et métadonnées OCR/texte insuffisant. | Un parcours supplémentaire du texte déjà extrait, sans nouvelle lecture du PDF. Bibliothèque standard uniquement. |
-| `reliability.py` / `decimal_value`, `derived`, `numeric_checks` | Variations signées et pourcentages en `Decimal`, tolérance liée à l’arrondi affiché. Recherche de discordances sur une entité unique. | Calculs locaux, aucun modèle ni tokenizer. |
-| `reliability.py` / `citation_checks`, `quote_checks` | Existence des pages, appartenance aux entrées, disponibilité du texte ; contrôle limité de citations textuelles exactes présentes dans le registre. | Parcours des réponses et des éléments structurés. Pas de recherche sémantique. |
-| `reliability.py` / `note`, `merge_note`, `combined`, `prepare_input` | Pages et sections conservées hors Markdown, alertes transmises, bloc de preuves borné et dédupliqué par élément source. Repli compact si le contexte est trop serré. | Entrées de fusion/rapport plus longues ; une seconde vérification de contexte seulement si le bloc complet ne tient pas. |
-| `reliability.py` / `certainty_checks`, `report_warnings` | Signaux lexicaux prudents pour certaines causalités affirmatives et l’étalonnage « non mentionné » devenu « non réalisé ». Avertissements FR/EN ajoutés au rapport ; aucun remplacement de données. | Quelques expressions régulières ; texte supplémentaire seulement en cas d’alerte. |
-| `pipeline.py` / `run`, `generate`, `check_step` | Intégration des contrôles, conservation du registre et des diagnostics privés, recomposition des métadonnées à la reprise. Compteurs historiques conservés ; nouveaux compteurs publics sans valeurs sources. | Écritures JSON locales et contrôles des sorties, y compris des sorties réutilisées. |
-| `prompts.py` / `TEMPLATES`, version 4 | Association entité/variable/période/statut, conservation du caractère fictif et des hypothèses, réserves applicables aux conclusions ; rubriques adaptées au document. | Consignes d’étape légèrement plus longues. Prompt système et budgets inchangés. |
-| `tests/test_reliability.py`, `README.md`, `docs/api.md`, ce document | Tests et documentation des comportements, limites, mesures et validation manuelle. | Aucun coût d’exécution applicatif. |
+| `app.py` / `make_chunks` | Adds `parts` with exact passages and physical pages independently of any markers in the text. Model input at this stage stays the same. | One copy of the passages in chunk data and on disk. |
+| `reliability.py` / `build_evidence`, `extract_comparisons` | Records recognized numeric rows, context, periods, units, pages, identifiers, caveats identified by keywords, and metadata on OCR and insufficient text independently of the model's answers. | One additional pass over extracted text using the standard library. |
+| `reliability.py` / `decimal_value`, `derived`, `numeric_checks` | Computes signed changes and percentages with `Decimal` and allows for rounding at the displayed precision. Looks for discrepancies involving a uniquely identified entity. | Local calculations only. |
+| `reliability.py` / `citation_checks`, `quote_checks` | Checks whether pages exist, belong to the inputs and have text. Performs limited checks of exact quotes found in the evidence record. | Scans answers and structured entries. |
+| `reliability.py` / `note`, `merge_note`, `combined`, `prepare_input` | Keeps page and section metadata outside Markdown, carries warnings forward and adds a bounded evidence block deduplicated by source item. Uses a compact fallback when context is tight. | Longer merge and report inputs, with a second context check only when the full block does not fit. |
+| `reliability.py` / `certainty_checks`, `report_warnings` | Uses cautious lexical signals for some strong causal language and for cases where calibration goes from “not mentioned” to “not performed”. Appends French or English warnings to the report while preserving the original data. | A few regular expressions and extra text only when warnings fire. |
+| `pipeline.py` / `run`, `generate`, `check_step` | Runs the checks, saves evidence and private diagnostics, and rebuilds metadata on resume. Retains the historical counters and adds public counts that omit source values. | Local JSON writes and output checks, including on reused output. |
+| `prompts.py` / `TEMPLATES`, version 4 | Links entity, variable, period and status. Preserves fictional framing, hypotheses and caveats that apply to conclusions. Adapts the headings to the document. | Slightly longer stage instructions. The system prompt and token budgets are preserved. |
+| `tests/test_reliability.py`, `README.md`, `docs/api.md`, this report | Tests and documents behavior, limitations, measurements and manual validation. | No application runtime cost. |
 
-### Données numériques : périmètre volontairement limité
+### Supported numeric data
 
-Formats reconnus :
+The following source examples use French text and decimal commas.
 
 ```text
 A : 12,4 → 10,8 MWh
@@ -56,108 +56,108 @@ Bâtiment | Janvier–mars 2025 | Janvier–mars 2026 | Variation
 A · École | 12,4 MWh | 10,8 MWh | −12,9 %
 ```
 
-Les tableaux doivent comporter un en-tête avec deux années distinctes et des lignes complètes contenant deux valeurs de même unité. Les colonnes séparées par `|` ou plusieurs espaces sont acceptées. Les unités doivent être explicitement présentes dans les cellules ; la liste reconnue est définie dans `UNIT`. Un tableau aux unités seulement dans l’en-tête, multiligne, incomplet ou mal reconnu par OCR reste hors du contrôle automatique.
+Tables need a header with two distinct years and complete rows with two values in the same unit. Columns may be separated by `|` or multiple spaces. Units must appear in the cells and match an entry in `UNIT`. Tables with units only in the header, multiline or incomplete rows, or poor OCR fall outside the automatic check.
 
-Chaque ligne conserve entité, variable/contexte textuel, périodes disponibles, unité, page, texte source et statut. `source_unspecified` évite d’inventer un statut « mesuré » ; `calculated` désigne les variations recalculées. Une flèche sans périodes établit seulement un ordre de calcul, pas la comparabilité scientifique des mesures. Les conditions absentes restent inconnues.
+Each row retains the entity, variable or textual context, available periods, unit, page, source text and status. `source_unspecified` records an unknown source status without assuming the value was measured. `calculated` identifies recomputed changes. An arrow without periods establishes the calculation order only. Scientific comparability and unstated conditions remain unknown.
 
-Les virgules et points sont traités comme séparateurs décimaux ; les milliers peuvent être regroupés par espaces ordinaires, insécables ou fines insécables. Les formats mélangeant point et virgule sont refusés. **La ponctuation de milliers anglo-saxonne n’est pas interprétée** : un document utilisant `1,234` pour mille deux cent trente-quatre reste ambigu et demande une lecture humaine. Aucune substitution OCR, conversion d’unité ou réparation de cellule n’est effectuée.
+Commas and periods are treated as decimal separators. Thousands can be grouped with regular spaces, nonbreaking spaces or narrow nonbreaking spaces. Formats that mix periods and commas are rejected. **English-style thousands punctuation is unsupported.** If the document uses `1,234` for one thousand two hundred thirty-four, a person must resolve the ambiguity. The checks leave OCR text, units and cells as extracted.
 
-Une discordance de rapport est recherchée seulement si l’entité est unique dans les entrées pertinentes, les unités sont compatibles et la formulation indique une variation ou un résumé pourcentage/variation signés. Une valeur absolue signée isolée peut être une mesure : elle n’est pas traitée automatiquement comme une variation. Une autre période explicite, plusieurs lignes pour une même entité, des valeurs avant/après multiples ou une unité ambiguë font abandonner le contrôle. Les pourcentages et points de pourcentage ne sont pas confondus : les comparaisons dont l’unité source est `%` restent non contrôlées.
+The check looks for discrepancies only when the entity is unique among the relevant inputs, the units are compatible and the wording indicates a change or a summary pairing a signed percentage and a signed change. An isolated signed absolute value can be a measurement and is not automatically treated as a change. The check is skipped when there is a different explicit period, multiple rows for one entity, multiple before or after values, or ambiguous units. Percentage changes and percentage points are distinct, so comparisons with a source unit of `%` remain outside this check.
 
-Sur la fixture et le PDF de référence, les calculs donnent A = −1,6 MWh, B = +0,6 MWh, C = −1,6 MWh, total = −2,6 MWh, variation globale ≈ −7,24 %. La sortie `École (A) : −12,9 % (−2,6 MWh)` produit une alerte ciblée ; elle reste visible avec son avertissement.
+For the fixture and reference PDF, the calculations yield A = −1.6 MWh, B = +0.6 MWh, C = −1.6 MWh, a total of −2.6 MWh and an overall change of approximately −7.24%. The output `École (A) : −12,9 % (−2,6 MWh)` triggers a targeted warning and remains visible alongside it.
 
-`compare_quantities` fournit aussi un contrôle pour des quantités **déjà structurées** avec même entité, variable, période, unité et conditions. Prévision 3,0 / observation 2,6 donne un écart de −0,4, jamais automatiquement une contradiction. Des observations discordantes donnent une discordance numérique à examiner. Cette fonction n’infère pas ces champs depuis une prose libre. Les passages de prévision/observation repérés lexicalement sont conservés comme extraits sources.
+`compare_quantities` checks **already structured quantities** with matching entity, variable, period, unit and conditions. A forecast of 3.0 and an observation of 2.6 produce a difference of −0.4. The difference alone does not establish a contradiction. Conflicting observations produce a numeric discrepancy for review. The function requires these fields as input. Passages identified through forecast and observation keywords are retained as source extracts.
 
-Les sommes de tableaux ne sont pas certifiées : l’extraction actuelle ne garantit pas que les lignes constituent exactement le périmètre d’un total. Les incohérences de calcul d’une prose libre, les conversions d’unités et les associations sémantiques complexes restent à examiner manuellement. Les diagnostics indiquent `not_performed` lorsque rien n’a pu être contrôlé, ou `partial`, avec le nombre de contrôles réellement effectués.
+The extraction process cannot establish that the rows exactly match the scope of a table total, so totals require review. Calculation errors in free prose, unit conversions and complex semantic relationships also require manual review. Diagnostics report `not_performed` when no check was possible or `partial` with the number of checks performed.
 
-### Pages, réserves et fusions
+### Pages, caveats and merges
 
-Le domaine des pages est `1..page_count`, issu du lecteur PDF, pas des numéros imprimés ou des citations présentes dans un extrait. Les listes, références multiples et plages sont acceptées, y compris avec tirets Unicode ; les plages immenses sont contrôlées sans les développer en mémoire. Une page sans texte ou insuffisante après OCR existe néanmoins : elle déclenche un avertissement distinct.
+The PDF reader supplies the physical range `1..page_count` independently of printed page numbers and references in excerpts. The checks accept lists, multiple references and ranges, including ranges with Unicode dashes. Very large ranges are checked without expanding them in memory. An existing page with little or no text after OCR triggers a separate warning.
 
-**Une page existante ne prouve jamais que l’affirmation est étayée.** Le contrôle supplémentaire des citations textuelles se limite aux extraits du registre, normalisés pour la casse, les espaces et la ponctuation. Il signale une attribution douteuse ; il ne retrouve pas toutes les paraphrases et ne constitue pas une validation sémantique exhaustive.
+A citation to an existing page still needs corroboration. The exact-quote check is limited to extracts in the evidence record, normalized for case, spaces and punctuation. It flags questionable attributions. Paraphrases and full semantic validation fall outside its scope.
 
-Lorsqu’une ligne contient plusieurs références, le contrôle s’abstient si la page source de la citation figure parmi elles. Les autres références peuvent concerner d’autres affirmations de la même ligne. Une citation retrouvée sur une seule page source disponible reste signalée lorsque cette page est absente de toutes les références de la ligne.
+When a line has several references, the check skips it if the quote's source page is among them. The other references may support other statements on the same line. A quote found on only one available source page still triggers a warning when none of the references points to that page.
 
-Les enveloppes de notes conservent toutes leurs pages et sections d’origine, même si le modèle ne cite plus rien. Elles transmettent également les codes d’alertes antérieurs, éventuellement déjà résolus. Les réserves restent dans le registre source, jamais remplacées par les interprétations du modèle. Les mots-clés identifient des **candidats**, pas des faits scientifiquement qualifiés.
+Note records retain all their original pages and sections even when the model drops every citation. They also carry forward earlier warning codes, including warnings that may already have been resolved. Caveats remain in the source evidence record alongside any interpretations the model produces. Keywords identify **candidates** for review.
 
-Le bloc source ajouté aux fusions et au rapport est plafonné à **2 400 caractères**, compte d’omissions compris. Les lignes numériques disposent d’une première part bornée ; les réserves favorisent lexicalement les précautions causales et les hypothèses nommées. Le reste de l’espace est réutilisé. Les doublons purement fictifs ne sont pas tous répétés. Les extraits trop longs ne sont pas coupés en citations incomplètes : ils restent dans le registre, avec les autres extraits omis. Cette sélection ne garantit pas de choisir toutes les informations essentielles sur un long document.
+The evidence block added to merges and the report is capped at **2,400 characters**, including the omission count. Numeric rows get an initial bounded share. Keyword matching prioritizes causal caveats and named hypotheses. The remaining space is reused, and some duplicate fictional framing is left out. Overlong extracts remain in the source record with other omitted extracts, preserving the full quotation. On a long document, the selection can miss essential information.
 
-Si le contexte complet ne tient pas, une vérification supplémentaire tente les mêmes notes et métadonnées sans ce bloc, avec mention explicite de l’omission. Cela évite une fusion ajoutée uniquement pour loger les preuves. Le plafond choisi (`evidence_prompt_limit`) est enregistré. Si les notes elles-mêmes ne tiennent pas, les garde-fous de fusion/contextes existants s’appliquent. Le registre complet reste disponible localement ; il n’est pas possible de promettre que toutes ses réserves apparaîtront dans le rapport généré.
+If the full input exceeds the context window, another check tries the same notes and metadata with the block omitted and an explicit omission message. This avoids adding a merge solely to fit the evidence. The chosen cap is saved as `evidence_prompt_limit`. If the notes alone exceed the context window, existing merge and context safeguards apply. The full source record remains available locally for checking caveats the generated report may omit.
 
-### Sauvegarde, reprise et confidentialité
+### Saving, resuming and privacy
 
-Dans `data/jobs/<id>/artifacts/<configuration-hash>/` :
+The directory `data/jobs/<id>/artifacts/<configuration-hash>/` contains the following files.
 
-- `chunks.json` inclut les passages/pages dans `parts` ;
-- `source_evidence.json` conserve les éléments reconnus, les réserves et leur provenance ; il est vérifié par le manifeste et ses dépendances ;
-- `quality_checks.json` conserve le périmètre pages/sections de chaque sortie, les alertes détaillées et les contrôles non effectués. C’est un diagnostic recalculable, pas une autorité utilisée pour modifier le rapport ;
-- les notes, fusions et réponses finales restent des fichiers Markdown bruts. Le rapport publié à l’emplacement historique ajoute les avertissements, sans modifier la réponse archivée du modèle.
+- `chunks.json` includes the passages and pages in `parts`.
+- `source_evidence.json` retains recognized evidence, caveats and provenance. The manifest and its dependencies verify the file.
+- `quality_checks.json` records the page and section scope of each output, detailed warnings and checks that could not be performed. It is a recomputable diagnostic. It does not drive changes to the report.
+- Notes, merges and final model responses remain raw Markdown files. The published report at the historical path adds warnings while preserving the archived model response.
 
-Le registre est reconstruit si son empreinte est invalide. Les diagnostics sont recalculés même pour les générations réutilisées. Le versionnement des dépendances invalide les anciens artefacts de génération lors d’une reprise avec ce code ; prévoir donc une possible réanalyse des anciennes tâches. Les snapshots de prompts restent immuables : **créer une nouvelle tâche pour bénéficier des prompts version 4**. Les anciens rapports sont archivés avant remplacement, comme auparavant.
+The evidence record is rebuilt if its hash is invalid. Diagnostics are recalculated even for reused generations. Dependency versions invalidate older generation artifacts when resuming with this code, so older jobs may need reanalysis. Prompt snapshots are immutable. **Create a new job to use version 4 prompts.** Previous reports are archived before replacement.
 
-Aucune migration SQLite ni nouvelle dépendance. Ne pas éditer manuellement les artefacts. Le registre et les diagnostics contiennent des données documentaires privées et doivent être sauvegardés/protégés comme les notes existantes. Les logs et métriques API ne reçoivent que des compteurs et codes ; aucun nouveau endpoint ne publie ces fichiers. Les textes extraits, y compris leurs éventuelles instructions malveillantes, ne modifient ni paramètres, ni système, ni règles de vérification. Les protections de génération existantes restent nécessaires.
+The implementation requires the existing SQLite schema and dependencies. Keep artifacts under application control. The evidence record and diagnostics contain private document data. Protect and back them up as you would existing notes. Logs and API metrics receive only counts and codes. The files remain private. Extracted text, including malicious instructions it may contain, has no authority over settings, system instructions or verification rules. Existing generation protections remain necessary.
 
-## Tests et compatibilité
+## Tests and compatibility
 
-Suite initiale : **66 tests, 64 réussites, 2 erreurs** dues à l’absence de Tesseract. Suite après modification : **88 tests, 86 réussites, les mêmes 2 erreurs d’environnement**. Les 22 nouveaux tests passent. Les deux tests concernés sont `test_image_pdf_uses_ocr` et `test_mixed_pdf_ocr_only_scan_page` dans `test_ocr.TestExtraction` ; ils n’ont pas été désactivés ni modifiés.
+The initial suite had **66 tests, 64 passes and two errors** because Tesseract was unavailable. After the changes, **86 of 88 tests passed**, with the same two environment errors. All 22 new tests passed. The two affected tests, `test_image_pdf_uses_ocr` and `test_mixed_pdf_ocr_only_scan_page` in `test_ocr.TestExtraction`, remained enabled and unchanged.
 
-| Critère demandé | Vérification effectuée |
+| Requested criterion | Verification |
 | --- | --- |
-| A — Pages impossibles | Pages 1/3 existantes, page 4 signalée ; aucune validation sémantique déclarée. |
-| B — Entités/chiffres | Quatre variations, pourcentage global, attribution erronée à A et signe erroné pour B. |
-| C — Prévision/observation | Écart de 0,4 avec contexte explicitement comparable, statut de comparaison et refus des périmètres différents. |
-| D/E — Prudence | Réserves conservées malgré trois omissions simulées ; alertes lexicales FR/EN et consignes de conclusion. Ne teste pas la compréhension du modèle. |
-| F — Provenance | Listes/plages, références multiples, pages non consécutives, page vide, OCR simulé sur PDF réel, référence trompeuse déjà présente dans le texte, citation exacte sur mauvaise page. |
-| G — Unicode | Chaîne demandée, accents, minus Unicode, espaces insécables, conservation JSON/Markdown ; anciens tests UTF-8 intégralement conservés. |
-| H — Fusions | Sources chiffrées proches, hypothèses/réserves, écart prévision/observation, métadonnées indépendantes ; 20 sections, deux niveaux de fusion, reprise. |
-| I — Profils | Même sortie erronée contrôlée avec Low, Medium, High et Ultra ; mêmes critères, budgets du profil conservés. |
-| J — Robustesse | Données OCR incorrectes, cellules/unités manquantes, ambiguïtés, zéro initial, arrondis, périodes différentes ; notes Markdown sans schéma imposé. Tests de flux tronqués/malformés existants conservés. |
+| A — Nonexistent pages | Pages 1 and 3 exist, and page 4 is flagged. The check makes no semantic validation claim. |
+| B — Entities and figures | Four changes, the overall percentage, a figure wrongly attributed to A and an incorrect sign for B. |
+| C — Forecasts and observations | A difference of 0.4 in an explicitly comparable context, comparison status and rejection of different scopes. |
+| D/E — Scientific caution | Caveats survive three simulated omissions. French and English lexical warnings and conclusion instructions are covered. Model comprehension remains untested. |
+| F — Provenance | Lists, ranges, multiple references, nonconsecutive pages, an empty page, simulated OCR on a real PDF, a misleading reference already in the text and an exact quote cited on the wrong page. |
+| G — Unicode | The requested string, accents, Unicode minus signs, nonbreaking spaces and preservation in JSON and Markdown. All earlier UTF-8 tests were retained. |
+| H — Merges | Similar numeric evidence, hypotheses, caveats, forecast–observation gaps and independent metadata. The test uses 20 sections and covers two merge levels and resumption. |
+| I — Profiles | The same incorrect output is checked under Low, Medium, High and Ultra with the same criteria and each profile's saved budgets. |
+| J — Robustness | Incorrect OCR data, missing cells and units, ambiguity, a starting value of zero, rounding, different periods and Markdown notes without an enforced schema. Existing tests for truncated and malformed streams were retained. |
 
-Les tests d’intégration utilisent les vraies routes Flask, SQLite, manifestes, sauvegardes, reprise et téléchargement UTF-8 avec modèle simulé et réseau interdit. Sur 20 sections : 20 analyses + 5 fusions au premier niveau + 1 au second + 1 rapport = **27 appels** ; après échec du rapport, **1 seul** appel à la reprise ; après réussite, **0 génération** pour rejouer les artefacts vérifiés. Les tests existants à huit sections conservent leurs **11 appels**.
+Integration tests exercise real Flask routes, SQLite, manifests, saving, resuming and UTF-8 downloads with a simulated model and network access disabled. The 20-section case uses **27 calls** (20 analyses, five first-level merges, one second-level merge and one report). Resuming after report failure takes **one call**. Replaying verified artifacts after success takes **zero generation calls**. The existing eight-section cases still take **11 calls**.
 
-Le PDF local `PDF_TEST_ANALYSE_FR_DOCUMENT_PROCESSOR.pdf` est présent mais ignoré par Git. Le test associé utilise réellement son extraction et son découpage : 3 pages, 1 section, 4 lignes reconnues, 2 générations simulées. S’il manque dans un clone, seul ce test local est ignoré ; les fixtures textuelles incluses dans les tests restent autonomes.
+The local reference PDF `PDF_TEST_ANALYSE_FR_DOCUMENT_PROCESSOR.pdf` was available during the audit and is ignored by Git. Its test exercises real extraction and chunking on three pages, yielding one section, four recognized rows and two simulated generations. A clone without the PDF skips that test. The bundled text fixtures are self-contained.
 
-Le suivi en direct, le raisonnement séparé, les téléchargements, les langues explicites FR/EN et Unicode passent leurs tests Python. Les styles/thèmes, Docker, llama.cpp et les profils n’ont pas été modifiés. Le mode `auto` continue de suivre la question pour la génération ; comme les métadonnées historiques, les nouveaux avertissements utilisent l’anglais lorsque la langue n’est pas explicitement française.
+The Python tests for live output, separate reasoning, downloads, explicit French and English language settings, and Unicode passed. The changes left styles and themes, Docker, llama.cpp and the profiles unchanged. In `auto` mode, generation still follows the question language. Like the historical metadata, the new warnings default to English unless French is explicitly selected.
 
-Syntaxe Python et plan de benchmark hors ligne : réussis. Tests navigateur et syntaxe JavaScript non exécutés : **Node.js absent**. Construction Docker et validation Compose non exécutées : **Docker absent**. OCR réel non validé ici ; extraction/OCR simulé et transport de sa provenance validés. Aucun test réel Qwen ni benchmark d’inférence long n’a été lancé.
+Python syntax checks and the offline benchmark plan passed. Browser tests and JavaScript syntax checks required Node.js, which was unavailable. Docker builds and Compose validation required Docker, which was also unavailable. The audit verified simulated extraction, OCR and provenance transport. Real OCR, live Qwen and long inference benchmarks remained untested.
 
-## Performance mesurée et limites des mesures
+## Performance measurements and limitations
 
-Micro-mesure locale sous Python 3.14.4 : construction du registre depuis le texte déjà extrait, fabrication du bloc source, contrôle d’une courte réponse, médiane de sept exécutions. Le jeu de 120 pages répète les trois pages de référence avec de nouvelles pages physiques ; ce n’est pas une mesure complète d’analyse d’un PDF long. Pic d’allocations Python mesuré séparément avec `tracemalloc`, hors extraction et hors moteur.
+The local Python 3.14.4 microbenchmark measured building the evidence record from already extracted text, constructing the evidence block and checking a short answer. The times are medians from seven runs. The 120-page fixture repeats the three reference pages with new physical page numbers to isolate these operations. Peak Python allocations were measured separately with `tracemalloc`, excluding extraction and the inference engine.
 
-| Jeu | Temps médian approximatif | Pic Python supplémentaire approximatif | Registre JSON UTF-8 | Bloc ajouté au prompt |
+| Data set | Approximate median time | Approximate additional Python peak | UTF-8 JSON evidence record | Block added to the prompt |
 | --- | ---: | ---: | ---: | ---: |
-| PDF de référence, 3 pages | 3,2 ms | 29 Kio | 7,9 Ko | 2 322 caractères |
-| Fixture textuelle, 120 pages | 118 ms | 830 Kio | 312 Ko | 2 327 caractères |
+| Reference PDF, 3 pages | 3.2 ms | 29 KiB | 7.9 kB | 2,322 characters |
+| Text fixture, 120 pages | 118 ms | 830 KiB | 312 kB | 2,327 characters |
 
-Ces mesures ne concernent pas le CPU i5-4210H de référence, le RSS total ni la durée d’inférence. Elles ne prouvent aucun gain de vitesse.
+These measurements exclude the reference i5-4210H CPU, total RSS and inference time. They provide no evidence of a speedup.
 
-- Aucun appel LLM de vérification, ni continuation automatique.
-- Aucune tokenisation dans le module de fiabilité. Les vérifications de contexte normales sont conservées ; une nouvelle tokenisation est possible uniquement pour le repli compact en cas de contexte serré.
-- Un parcours supplémentaire du texte extrait ; aucune relecture supplémentaire du PDF pour les contrôles.
-- Calculs `Decimal`, analyses de chaînes et écritures de diagnostics supplémentaires. Le registre et les passages de découpage augmentent la mémoire et le stockage proportionnellement au document ; aucune copie de modèle, image OCR ou embedding supplémentaire.
-- Prompts d’étape : sections 1 321 → 1 581 caractères, fusions 836 → 1 117, final 1 084 → 1 557. Le système reste inchangé. Le bloc source s’ajoute seulement aux entrées de fusion/final, pas à chaque section.
-- Les générations peuvent coûter davantage en prétraitement à cause des entrées plus longues. Ni tokens réellement utilisés, ni temps Qwen, ni mémoire du moteur, ni qualité finale réelle n’ont été mesurés ici. Aux limites du contexte, le plan de fusion peut toujours varier en raison des métadonnées/consignes ; le repli compact limite l’impact des preuves.
-- Budgets Low inchangés : `3000 / 3072 / 2048 / 3072`. Les trois autres profils, le mode historique, le multiplicateur de détail, la fenêtre de contexte et les paramètres d’inférence restent inchangés.
+- The checks add zero verification calls to the LLM and never automatically continue a generation.
+- The reliability module performs no tokenization. Normal context checks still run. Additional tokenization is possible only for the compact fallback when the context is tight.
+- The checks make one extra pass over extracted text and use the extraction already in memory.
+- The changes add `Decimal` calculations, string checks and diagnostic writes. The evidence record and chunk passages add memory and storage in proportion to document size. They require no additional model copies, OCR images or embeddings.
+- Stage prompt sizes changed from 1,321 to 1,581 characters for sections, from 836 to 1,117 for merges and from 1,084 to 1,557 for the final report. The system prompt stayed the same. Only merge and final report inputs receive the evidence block.
+- Longer model inputs may increase preprocessing costs. Actual token use, Qwen runtime, engine memory and real report quality were outside these measurements. Near the context limit, metadata and instructions can still change the merge plan. The compact fallback limits the impact of the evidence.
+- Low retains its `3000 / 3072 / 2048 / 3072` budgets. The other three profiles, legacy mode, detail multiplier, context window and inference settings were preserved.
 
-## Benchmark qualité à effectuer manuellement
+## Manual quality benchmark
 
-Les tests ne donnent **aucune nouvelle note sur 20**. La référence humaine de 14/20 reste la dernière évaluation réelle disponible. La cible de 17/20 n’est pas démontrée.
+The tests establish no new score out of 20. The last human assessment was **14/20**. The target of **17/20** remains unverified.
 
-Pour comparer une nouvelle tâche Low sur le PDF de référence, conserver la question, le modèle, les budgets, les réglages moteur et les conditions de cache ; relever les métriques existantes (tokens d’entrée/sortie, prefill/decode, appels, temps total, mémoire et erreurs). Examiner le PDF en parallèle du rapport, y compris les avertissements et les omissions.
+When comparing a new Low job on the reference PDF, keep the question, model, budgets, engine settings and cache conditions fixed. Record the existing metrics for input and output tokens, prefill and decode, calls, total time, memory and errors. Review the report against the PDF, including warnings and omissions.
 
-| Critère humain | Maximum | Points à vérifier |
+| Human review criterion | Maximum | What to check |
 | --- | ---: | --- |
-| Exactitude des chiffres | 5 | A/B/C/total distincts, signes, MWh/kWh, −7,24 %, prévision 3,0 vs observation 2,6 et écart 0,4. |
-| Méthodes/hypothèses | 3 | H1/H2 non vérifiées, période janvier–mars et conditions de comparaison. |
-| Prudence scientifique | 4 | Causalité non démontrée, météo/occupation non isolées, étalonnage non mentionné. |
-| Références de page | 3 | Existence et soutien réel des affirmations examinés séparément. |
-| Exhaustivité/fidélité | 3 | Caractère fictif, données absentes, référence externe non vérifiée, discordance de la note à 10 % avec réserve de périmètre. |
-| Structure/lisibilité | 2 | Rubriques pertinentes, réserves cohérentes avec la conclusion, absence de répétitions inutiles. |
+| Numeric accuracy | 5 | Distinct A/B/C/total figures, signs, MWh/kWh, −7.24%, the forecast of 3.0 versus the observation of 2.6, and the difference of 0.4. |
+| Methods and hypotheses | 3 | Unverified H1 and H2, the January–March date range and comparison conditions. |
+| Scientific caution | 4 | Causality remains unproven, weather and occupancy effects were not isolated, and calibration was not mentioned. |
+| Page references | 3 | Check separately that each page exists and that it actually supports the claim. |
+| Completeness and fidelity | 3 | Fictional framing, missing data, an unverified external reference and the discrepancy in the note citing 10%, with the scope caveat. |
+| Structure and readability | 2 | Relevant headings, caveats consistent with the conclusion and no unnecessary repetition. |
 
-Justifier les pénalités et conserver les rapports pour comparaison. Aucun score scientifique ne peut être établi par les seuls tests de chaînes ou compteurs.
+Explain deductions and keep reports for comparison. Scientific scoring requires human review beyond string checks and counters.
 
-## Validation locale et futur déploiement manuel
+## Local validation and future manual deployment
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -p test_reliability.py -v
@@ -169,11 +169,11 @@ for file in static/js/*.js; do node --check "$file"; done
 git diff --check
 ```
 
-Installer les prérequis de développement décrits dans le README pour exécuter Tesseract réel et Node. Le plan de benchmark ci-dessus n’effectue aucun appel réseau. La suite ordinaire n’a pas besoin de llama.cpp. Un essai réel du modèle constitue une validation optionnelle distincte.
+Install the development prerequisites in the README to run the real Tesseract and Node checks. The benchmark plan above makes no network calls. The regular test suite runs without llama.cpp. A live model run is a separate, optional validation.
 
-Fichiers applicatifs/documentaires modifiés : `app.py`, `document_processor/pipeline.py`, `document_processor/prompts.py`, `README.md`, `docs/api.md`. Fichiers ajoutés : `document_processor/reliability.py`, `tests/test_reliability.py`, `docs/documentary-reliability.md`. La modification de `.gitignore` était déjà présente à l’ouverture de la tâche et n’a pas été retouchée. `git diff --stat` ne compte pas les nouveaux fichiers non suivis : consulter aussi `git status --short` et leur contenu.
+The implementation modified `app.py`, `document_processor/pipeline.py`, `document_processor/prompts.py`, `README.md` and `docs/api.md`. It added `document_processor/reliability.py`, `tests/test_reliability.py` and `docs/documentary-reliability.md`. The `.gitignore` change predated the implementation. Use `git status --short` and inspect the new files as well as running `git diff --stat`, which excludes untracked files.
 
-État de `git diff --stat` à la livraison, incluant la ligne préexistante de `.gitignore` :
+The recorded `git diff --stat` at handoff included the pre-existing `.gitignore` line.
 
 ```text
  .gitignore                     |  1 +
@@ -185,10 +185,10 @@ Fichiers applicatifs/documentaires modifiés : `app.py`, `document_processor/pip
  6 files changed, 98 insertions(+), 32 deletions(-)
 ```
 
-S’y ajoutent les trois nouveaux fichiers non suivis : module de fiabilité (498 lignes), tests (390 lignes) et présent compte rendu. Rien n’a été ajouté à l’index Git.
+Three new files remained untracked at handoff. The reliability module had 498 lines, the tests had 390 lines, and the third file was this report. Nothing was staged.
 
-Pour un futur déploiement, examiner ces changements, exécuter les contrôles dans l’environnement cible Python 3.12/Tesseract/Node/Docker, puis suivre la procédure de sauvegarde/mise à jour manuelle existante dans le README et `docs/migration-v2.md`. Préserver `.env`, le prompt réel et les données ; aucune nouvelle variable ni migration de base n’est nécessaire. Prévoir les réanalyses éventuelles à la reprise, créer une nouvelle tâche Low, vérifier le téléchargement et comparer le rapport au PDF avant généralisation. Aucune de ces opérations de production n’a été exécutée.
+For a future deployment, review the changes, run the checks in the target Python 3.12 environment with Tesseract, Node and Docker, and follow the existing manual backup and update procedure in the README and `docs/migration-v2.md`. Preserve `.env`, the deployed prompt and the data. The implementation uses the existing environment variables and database schema. Plan for jobs that may need reanalysis on resume, create a new Low job, verify its download and compare the report with the PDF before rolling out more broadly. No production steps were performed during the audit.
 
-## Limites restantes
+## Remaining limitations
 
-Le petit modèle peut encore omettre une réserve, attribuer un chiffre à une mauvaise variable, ignorer une consigne ou produire une conclusion scientifiquement erronée. Les contrôles ne reconstruisent pas tous les tableaux, ne valident pas toutes les références et ne détectent pas toutes les causalités ou contradictions. Les alertes lexicales ont des faux positifs et faux négatifs ; elles ne tiennent pas lieu d’analyse scientifique. Une absence d’alerte, un calcul textuellement cohérent ou une page existante ne prouvent pas la vérité d’un rapport. Le registre rend une revue plus traçable ; il ne remplace pas cette revue.
+The small model can still omit a caveat, assign a value to the wrong variable, ignore an instruction or produce a scientifically incorrect conclusion. The checks cover only certain tables, references, causal claims and contradictions. Lexical warnings can produce false positives and false negatives. A report can contain errors even when it has no warnings, its calculations appear consistent or the cited pages exist. The evidence record helps reviewers trace claims back to the source, and scientific validation still requires review.

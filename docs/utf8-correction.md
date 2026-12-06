@@ -1,40 +1,40 @@
-# UTF-8 : comportement actuel et anciens rapports
+# UTF-8 handling and older reports
 
-## Cause et correction
+## Cause and fix
 
-Un ancien lecteur SSE utilisait `decode_unicode=True`. Pour un flux sans charset, Requests pouvait choisir Latin-1 et transformer les octets UTF-8 en texte comme `assemblÃ©e`. Le défaut a été reproduit avec une réponse HTTP simulée, sans appel à Qwen.
+An earlier SSE reader used `decode_unicode=True`. For a stream without a declared charset, Requests could choose Latin-1 and misread UTF-8 bytes, producing text such as `assemblÃ©e`. A simulated HTTP response reproduced the bug without calling Qwen.
 
-Le client actuel reconstitue les lignes SSE en octets, puis les décode une seule fois en UTF-8 strict. Les réponses JSON et la sortie OCR sont également décodées en UTF-8. Les fichiers texte et les snapshots sont lus et écrits en UTF-8 ; le téléchargement annonce `text/markdown; charset=utf-8`.
+The current client reassembles SSE lines as bytes and decodes each line once using strict UTF-8. It also decodes JSON responses and OCR output as UTF-8, reads and writes text files and snapshots in UTF-8, and serves downloads as `text/markdown; charset=utf-8`.
 
-Un flux ou une sortie OCR contenant des octets invalides échoue avec `invalid_stream_encoding` ou `invalid_ocr_encoding`. Aucun remplacement automatique de caractères n'est appliqué.
+Invalid bytes in a stream or OCR output cause `invalid_stream_encoding` or `invalid_ocr_encoding`. The client rejects the invalid input without substituting characters.
 
-Cela corrige le transport du texte. Une mauvaise extraction PDF, une erreur d'OCR ou un texte incorrect produit par le modèle restent possibles.
+The fix applies to text transport. PDF extraction, OCR and model generation can still introduce errors.
 
-## Effet sur les analyses existantes
+## Effect on existing analyses
 
-Les rapports terminés restent téléchargeables à l'identique. Le démarrage ne répare pas leurs textes.
+Completed reports remain available for download in their original form, including any text that was misdecoded before the fix.
 
-Lors d'une reprise, la dépendance `text_transport_version` empêche de réutiliser les sorties du modèle antérieures à la correction. Les étapes d'extraction compatibles sont conservées. Un rapport publié remplacé est archivé dans `previous_reports/`.
+When an analysis resumes, the `text_transport_version` dependency prevents reuse of model outputs saved before the fix. Compatible extraction results remain reusable. The application archives a published report in `previous_reports/` when replacing it.
 
-La reprise garde les prompts et budgets enregistrés. Pour appliquer les prompts actuels ou refaire une analyse terminée, créer une nouvelle analyse du PDF.
+Resuming uses the saved prompts and budgets. To apply the current prompts or rerun a completed analysis, start a new analysis of the PDF.
 
-## Vérifier
+## Verification
 
-Depuis la racine du projet, avec les dépendances installées :
+Run the following commands from the project root after installing the dependencies.
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -p test_encoding.py -v
 node tests/test_polling.js
 ```
 
-Les tests couvrent le français et d'autres écritures, les caractères UTF-8 coupés entre fragments réseau, les charsets trompeurs, les notes, les fusions, SQLite, l'aperçu et le téléchargement. Ils utilisent un modèle simulé et ne mesurent pas la qualité d'une réponse Qwen réelle.
+The tests cover French and other writing systems, UTF-8 characters split across network chunks, misleading charset declarations, notes, merges, SQLite, previews and downloads. They use a simulated model. Evaluating real Qwen output quality requires a separate run.
 
-Après [mise à jour du conteneur](migration-v2.md), lancer un petit PDF français et vérifier l'aperçu puis le Markdown téléchargé : accents, apostrophes, unités et symboles comme `−2,5 °C` et `±0,2 %`.
+After [updating the container](migration-v2.md), analyze a small French PDF. Check accents, apostrophes, units and symbols such as `−2,5 °C` and `±0,2 %` in the preview and then in the downloaded Markdown.
 
-## Anciens fichiers corrompus
+## Older files with garbled text
 
-Un fichier UTF-8 valide peut déjà contenir du texte mal décodé. Modifier son charset ou le réenregistrer en UTF-8 ne restaure pas les caractères d'origine.
+A valid UTF-8 file can already contain misdecoded text. Changing its charset or resaving it as UTF-8 preserves the garbled characters.
 
-La solution la plus simple reste une nouvelle analyse depuis le PDF. Pour un rapport à conserver, travailler sur une copie distincte, garder l'original et examiner chaque correction. Ne pas modifier les artefacts actifs ou leurs manifestes.
+The simplest solution is to reanalyze the original PDF. If you need to keep an existing report, save the original, edit a separate copy and review every correction. Leave active artifacts and their manifests intact.
 
-L'inversion `fragment.encode("latin-1").decode("utf-8")` n'est valable que si le fragment a réellement suivi ce mauvais décodage. Elle ne doit pas être appliquée à tout un rapport : des caractères comme `Ã`, `Â` ou `â` peuvent être légitimes. Si des octets ont été perdus ou remplacés par `�`, une réparation exacte n'est pas garantie.
+The reversal `fragment.encode("latin-1").decode("utf-8")` applies only to a fragment that was actually misdecoded in this way. Limit it to affected fragments because characters such as `Ã`, `Â` or `â` can be legitimate. If bytes were lost or replaced with `�`, exact recovery may be impossible.
